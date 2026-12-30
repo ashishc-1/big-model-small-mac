@@ -2,6 +2,7 @@
 // klcheck MODEL TEXT REF.bin save|cmp CACHE_MIB N_TOKENS BATCH
 #include "llama.h"
 #include "ggml-backend.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -14,7 +15,7 @@ int main(int c, char **v) {
     if (c < 8) return 1; ggml_backend_load_all(); llama_backend_init(); auto mp = llama_model_default_params(); mp.n_gpu_layers = 99; mp.load_mode = LLAMA_LOAD_MODE_MMAP; mp.lazy_mode = LLAMA_LAZY_MODE_ON; mp.load_mtp = false;
     auto cpu = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
     llama_model_tensor_buft_override ov[] = {{"per_layer_token_embd", cpu}, {"\\.ffn_(up|down|gate|gate_up)_exps", cpu}, {nullptr, nullptr}}; mp.tensor_buft_overrides = ov;
-    llama_model * m = llama_model_load_from_file(v[1], mp); if (!m) return 2; auto cp = llama_context_default_params(); cp.n_ctx = 4096; cp.n_batch = cp.n_ubatch = 32; cp.type_k = cp.type_v = GGML_TYPE_Q8_0; cp.moe_cache_size = (size_t) atol(v[5]) << 20; cp.n_threads = 6;
+    llama_model * m = llama_model_load_from_file(v[1], mp); if (!m) return 2; auto cp = llama_context_default_params(); cp.n_ctx = 4096; cp.n_batch = cp.n_ubatch = std::max(32, atoi(v[7])); cp.type_k = cp.type_v = GGML_TYPE_Q8_0; cp.moe_cache_size = (size_t) atol(v[5]) << 20; cp.n_threads = 6;
     llama_context * x = llama_init_from_model(m, cp); if (!x) return 3; const llama_vocab * vo = llama_model_get_vocab(m); const int V = llama_vocab_n_tokens(vo);
     std::ifstream f(v[2]); std::stringstream ss; ss << f.rdbuf(); std::string t = ss.str(); std::vector<llama_token> tk(t.size() + 8); int n = llama_tokenize(vo, t.data(), t.size(), tk.data(), tk.size(), false, true); n = std::min(n, atoi(v[6])); const int B = atoi(v[7]);
     const bool save = std::string(v[4]) == "save"; FILE * r = fopen(v[3], save ? "wb" : "rb"); if (!r) return 4;
