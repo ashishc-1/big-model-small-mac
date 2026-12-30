@@ -5,7 +5,22 @@ The always-used weights stay in memory and the experts stream from the SSD, thro
 
 **Status: experimental.** Everything was measured on one Mac.
 
-## Results so far
+## Mistral 5 Nano (current main model)
+
+Mistral 5 Nano, also published as NemoChonk Nano 95B-A7B Preview, in the [GSQ-RCO builds of ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF). It uses 10 of 512 experts per layer, so it streams from the SSD like Flash-Next. No draft model, 3000 MiB expert cache, three mixed topics, 360 tokens, temperature 0:
+
+| Build | File | Speed | Peak memory | Perplexity on human-written maths, code and questions, 5 pieces of 1,024 tokens |
+|---|---:|---:|---:|---:|
+| IQ2_XXS (`./llm small`) | 28.1 GB | 19.3 tok/s | 7.2 GB | 3.16 |
+| IQ2_S (`./llm`) | 34.1 GB | 16.7 tok/s | 8.0 GB | **2.79** |
+
+- The lookahead gives the same text as without it on three prompts (routing preference off, temperature 0).
+- Routing preference `d = 0.8` on IQ2_XXS, 359 tokens: KL 0.0026, same top token 98.6%, perplexity x1.009, SSD reads 151 to 59 MB per token.
+- Strict quiz of 22 questions on IQ2_XXS: 21 right, with thinking and a limit of 4,000 tokens. Flash-Next got 20 without thinking and a limit of 1,500, so the two are not directly comparable.
+- A 0.46 GB DFlash2 draft keeps the text identical but is not faster yet (18.3 tok/s) and takes 1.4 GB more.
+- Prompts are still slow: about 10 s for 574 tokens on IQ2_S.
+
+## Results on Qwen3.8-Flash-Next
 
 | Qwen3.8-Flash-Next (125B), GSQ-RCO Q2_0 | First run | Now |
 |---|---:|---:|
@@ -34,6 +49,9 @@ Qwen4-35B-A3B, GSQ-RCO IQ3_XXS, reached 25.5 tok/s on the three short prompts.
 | `GGML_METAL_MMA_HEADROOM=1` | Leaves room for other threads in the few-row kernels, replaces `DBG_SKIP_MMA`. |
 | `GGML_METAL_REORDER_WIDE=1`, `GGML_METAL_TOPK_CACHE=1`, `GGML_METAL_MOE_REDUCE_10=1` | Fewer and more parallel GPU dispatches per layer. |
 | `LLAMA_MOE_CACHE_BORROW=1` | Lends the prompt compute buffer to the expert cache between prompts, also on Metal. |
+| `LLAMA_DRAFT_RESERVE_BLOCK=1`, `LLAMA_LAYER_INP_EARLY=1` | Smaller compute buffers with a DFlash draft. Together with the next row, Flash-Next went from 8.8 to 7.9 GB peak (one topic). |
+| `LLAMA_MOE_PROMPT_DIRECT=1`, `LLAMA_MOE_CACHE_WORKER_BUF=1`, `LLAMA_CPU_COMPUTE_RELEASE=1` | Reads prompt experts straight into shared memory and drops temporary buffers: 9.0 to 8.3 GB peak on Mistral IQ2_S, same text. |
+| `LLAMA_MOE_PROMPT_AHEAD`, `LLAMA_MOE_PROMPT_PREDICT`, `LLAMA_MOE_CACHE_MAX_BATCH` | Experimental prompt read-ahead, off in the launcher. |
 | `DBG_SKIP_MMA=prefix` | Uses the mat-vec kernels for tensors with this name prefix. |
 | `LLAMA_MOE_CACHE_PROF=1`, `GGML_METAL_PROF=1..3` | Timing output. |
 

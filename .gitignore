@@ -5,3 +5,5 @@ engine/
 results/
 .DS_Store
 __pycache__/
+tools/suite/data/
+tools/suite/results/

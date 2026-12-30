@@ -20,5 +20,5 @@ try:
         r = json.load(urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{port}/v1/chat/completions', json.dumps({'messages': [{'role': 'user', 'content': q}], 'max_tokens': n, 'temperature': 0, 'chat_template_kwargs': {'enable_thinking': False}}).encode(), {'Content-Type': 'application/json'}), timeout=120)); rows.append(r['timings'])
 finally: p.terminate(); p.wait(20); stop.set()
 b = snap(); t = open(f'{R}/results/{lab}.log', errors='ignore').read(); g = lambda e: int((re.search(e, t) or [0, 0])[1]); tok = sum(r['predicted_n'] for r in rows); sp = [r['predicted_n']/r['predicted_ms']*1000 for r in rows]
-mb = (g(r'misses (\d+) \|') + g(r'lookahead read (\d+)'))*1.382/tok
+mb = (g(r'misses (\d+) \|') + g(r'lookahead read (\d+)'))*float(os.environ.get('EXPERT_MB', '1.382'))/tok  # size of one expert, 1.382 MB on Flash-Next Q2_0
 print(f"{lab}: {tok/sum(r['predicted_ms'] for r in rows)*1000:.1f} tok/s (" + ' '.join(f'{x:.0f}' for x in sp) + f") over {tok} | {mb:.0f} MB read per token | model memory peak {peak[0]-a['wired']:.1f} GB, least available {low[0]:.1f} GB, swapped out {1000*(b['out']-a['out']):.0f} MB", flush=True)
