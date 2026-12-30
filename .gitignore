@@ -1,0 +1,7 @@
+# model weights (about 100 GB) and built engine: see README for how to get them
+models/
+engine/
+# raw logs contain local paths
+results/
+.DS_Store
+__pycache__/

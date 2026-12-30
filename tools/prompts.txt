@@ -1,0 +1,6 @@
+Write a Python function that parses an ISO 8601 duration string into seconds, with error handling and three unit tests.
+Explain to a curious teenager why the sky is blue but sunsets are red.
+A train leaves at 14:10 travelling 80 km/h and another leaves the same station at 14:40 at 110 km/h. When and where does the second catch up? Show your working.
+Refactor this into a React component with hooks and explain each change: a page showing a searchable list of games fetched from /api/games.
+Give me a balanced argument for and against a four day work week for a small company.
+Write a Roblox Luau script that gives players a speed boost for ten seconds when they touch a part, with a cooldown per player.
