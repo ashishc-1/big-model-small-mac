@@ -11,11 +11,12 @@ Mistral 5 Nano, also published as NemoChonk Nano 95B-A7B Preview, in the [GSQ-RC
 
 | Expert cache | Speed | Peak memory |
 |---|---:|---:|
-| 1500 MiB (two topics) | 19.8 tok/s | 6.9 GB |
-| **2500 MiB (default)** | **21.2 tok/s** | **8.0 GB** |
-| 3500 MiB | 22.7 tok/s | 8.8 GB |
+| 1500 MiB (two topics, before the deferred lookup) | 19.8 tok/s | 6.9 GB |
+| **2500 MiB (default)** | **21.9 tok/s** | **8.2 GB** |
+| 3500 MiB | 23.4 tok/s | 9.2 GB |
 
-The first port ran at 16.7 tok/s with 8.0 GB. Early expert loading gives 6% of the gain (19.9 to 21.2 tok/s at 2500 MiB).
+The first port ran at 16.7 tok/s with 8.0 GB. At 2500 MiB, early expert loading took it from 19.9 to 21.2 tok/s, and the deferred lookup, compared side by side, from 21.3 to 21.9.
+A replay of recorded expert choices says that perfect prediction inside a token would end just under 25 tok/s at 2500 MiB: the first six expert layers cause 38% of the misses, right at the start of a token.
 
 Perplexity on human-written maths, code and questions (5 pieces of 1,024 tokens): IQ2_XXS 3.16, IQ2_S **2.79**.
 
@@ -24,8 +25,8 @@ Perplexity on human-written maths, code and questions (5 pieces of 1,024 tokens)
 - The new kernels against the old ones: KL 0.00002 at 3 rows, below 0.00001 at 1 row.
 - The lookahead gives the same text as without it on three prompts (routing preference off, temperature 0).
 - Routing preference `d = 0.8` on IQ2_XXS, 359 tokens: KL 0.0026, same top token 98.6%, perplexity x1.009, SSD reads 151 to 59 MB per token.
-- Strict quiz of 22 questions, with thinking and a limit of 4,000 tokens: IQ2_S 22 right on the first port and 22 right on the current engine (21.1 tok/s over 10,387 tokens), IQ2_XXS 21. Flash-Next got 20 without thinking and a limit of 1,500, so it is not directly comparable. Twenty-two questions are a check for damage, not a benchmark.
-- A 0.46 GB DFlash2 draft kept the text identical but was not faster on IQ2_XXS before the new kernels (18.3 against 19.3 tok/s) and took 1.4 GB more.
+- Strict quiz of 22 questions, with thinking and a limit of 4,000 tokens: IQ2_S 22 right on the first port and 22 right after the early loading was added (21.1 tok/s over 10,387 tokens), IQ2_XXS 21. Flash-Next got 20 without thinking and a limit of 1,500, so it is not directly comparable. Twenty-two questions are a check for damage, not a benchmark.
+- A 0.46 GB DFlash2 draft kept the text identical but does not pay: with the current engine 21.5 tok/s at 9.0 GB, while the same memory spent on the expert cache gives 23.4.
 - Prompts on IQ2_S: 43 tokens in 3.0 s, 574 in 7.3 s, 26 in 2.2 s (12.5, 10.2 and 2.7 s before the split at the last user message was dropped and pieces of 8 to 31 tokens went to the GPU). KL of the GPU path for 31 tokens: 0.00009.
 
 ## Results on Qwen3.8-Flash-Next
@@ -60,6 +61,7 @@ Qwen4-35B-A3B, GSQ-RCO IQ3_XXS, reached 25.5 tok/s on the three short prompts.
 | `LLAMA_DRAFT_RESERVE_BLOCK=1`, `LLAMA_LAYER_INP_EARLY=1` | Smaller compute buffers with a DFlash draft. Together with the next row, Flash-Next went from 8.8 to 7.9 GB peak (one topic). |
 | `LLAMA_MOE_PROMPT_DIRECT=1`, `LLAMA_MOE_CACHE_WORKER_BUF=1`, `LLAMA_CPU_COMPUTE_RELEASE=1` | Reads prompt experts straight into shared memory and drops temporary buffers: 9.0 to 8.3 GB peak on Mistral IQ2_S, same text. |
 | `LLAMA_MOE_CACHE_LEND_GROUPS=1`, `LLAMA_MOE_CACHE_LEND_NO_CLEAR=1` | Lends the prompt compute buffer to many expert groups, so that all layers get about the same share. One group used to get all of it. |
+| `LLAMA_MOE_CACHE_EARLY_DEFER=1`, `GGML_METAL_CHUNK_FIRST=16` | The GPU starts the attention at once, the expert lookup runs next to it. |
 | `LLAMA_MOE_CACHE_EARLY=1`, `LLAMA_MOE_CACHE_EARLY_SKIP=1`, `LLAMA_MOE_CACHE_EARLY_PHASES=1` | NemoChonk picks its experts before the attention, so their reads start there, without guessing. Cached experts run while missing ones load. |
 | `GGML_METAL_IQ_MMA=1`, `GGML_METAL_IQ_SHARE=1`, `GGML_METAL_IQ_PARTS=1` | Faster steps of 3 to 8 rows, an expert shared by several tokens is computed once. |
 | `GGML_METAL_EVENT_SYNC=1` | Waits for the GPU on a shared event: shorter gaps between CPU and GPU work. |
