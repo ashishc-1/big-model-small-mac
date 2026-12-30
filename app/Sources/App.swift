@@ -36,6 +36,7 @@ struct SettingsView: View {
     @Environment(Engine.self) private var engine
     @AppStorage("model") private var model = "mistral"
     @AppStorage("cache") private var cache = 2500
+    @AppStorage("fast") private var fast = false
     @AppStorage("sleepAfter") private var sleepAfter = 0
     @AppStorage("loadAtStart") private var loadAtStart = true
     @AppStorage("instructions") private var instructions = ""
@@ -48,6 +49,7 @@ struct SettingsView: View {
             Section {
                 Picker("Model", selection: $model) { ForEach(Engine.available) { Text("\($0.name): \($0.detail.lowercased())").tag($0.id) } }
                 Picker("Memory", selection: $cache) { Text("Light, about 7 GB").tag(1500); Text("Balanced, about 8 GB").tag(2500); Text("Fast, about 9 GB").tag(3500) }.disabled(model == "flash")
+                Picker("Speed", selection: $fast) { Text("Accurate").tag(false); Text("Faster, slightly less accurate").tag(true) }.disabled(model == "flash")
                 if changed, engine.state == .ready { HStack { Text("Takes effect when the model starts again.").foregroundStyle(.secondary); Spacer(); Button("Restart Now") { engine.sleep(); changed = false; Task { _ = await engine.wake() } }.disabled(engine.generating) } }
             }
             Section {
@@ -58,7 +60,7 @@ struct SettingsView: View {
             Section { LabeledContent("Model folder") { HStack { Text(Engine.root?.path(percentEncoded: false) ?? "Not found").foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle); Button("Choose…") { picking = true } } } }
         }
         .formStyle(.grouped).frame(width: 520).fixedSize(horizontal: false, vertical: true)
-        .onChange(of: model) { changed = true }.onChange(of: cache) { changed = true }
+        .onChange(of: model) { changed = true }.onChange(of: cache) { changed = true }.onChange(of: fast) { changed = true }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { if case .success(let u) = $0 { root = u.path(percentEncoded: false).replacingOccurrences(of: "/$", with: "", options: .regularExpression) } }
     }
 }

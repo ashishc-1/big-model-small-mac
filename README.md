@@ -9,14 +9,23 @@ The always-used weights stay in memory and the experts stream from the SSD, thro
 
 Mistral 5 Nano, also published as NemoChonk Nano 95B-A7B Preview, in the [GSQ-RCO builds of ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF). It uses 10 of 512 experts per layer, so it streams from the SSD like Flash-Next. No draft model, temperature 0, routing preference 0.8, five mixed topics, 600 tokens, nothing else running, IQ2_S build:
 
-| Expert cache | Speed | Peak memory |
-|---|---:|---:|
-| 1500 MiB (two topics, before the deferred lookup) | 19.8 tok/s | 6.9 GB |
-| **2500 MiB (default)** | **21.9 tok/s** | **8.2 GB** |
-| 3500 MiB | 23.4 tok/s | 9.2 GB |
+| Routing preference | Expert cache | SSD reads per token | Speed | Peak memory | Perplexity, tuning text | Perplexity, held-out text |
+|---|---:|---:|---:|---:|---:|---:|
+| 0 (exact) | | about 200 MB | | | 3.568 | 2.553 |
+| 0.8 | 2500 MiB | 91 MB | 21.9 tok/s | 8.2 GB | -0.8% | +0.1% |
+| **1.2 (default)** | 2500 MiB | 68 MB | **24.8 tok/s** | **8.1 GB** | +1.0% | -0.6% |
+| 1.6 (fast mode) | 2500 MiB | 53 MB | 26.6 tok/s | 8.2 GB | +0.9% | +1.1% |
+| 1.6 (fast mode) | 3500 MiB | 45 MB | 27.4 tok/s | 9.1 GB | | |
+| 2.4 (not offered) | 2500 MiB | 35 MB | 28.9 tok/s | 7.8 GB | +6.6% | +5.0% |
 
-The first port ran at 16.7 tok/s with 8.0 GB. At 2500 MiB, early expert loading took it from 19.9 to 21.2 tok/s, and the deferred lookup, compared side by side, from 21.3 to 21.9.
-A replay of recorded expert choices says that perfect prediction inside a token would end just under 25 tok/s at 2500 MiB: the first six expert layers cause 38% of the misses, right at the start of a token.
+The first port ran at 16.7 tok/s with 8.0 GB. Both texts are 900 tokens of human-written maths, code and exam questions that change topic often, read in steps of 3 tokens. SSD reads are from the speed runs, except the first row.
+
+What did not hold up:
+
+- Per-layer strengths. Layers differ a lot in what a swapped expert costs, and a tuned profile beat the uniform setting on the tuning text (KL 0.042 against 0.044 at the same reads). On the held-out text it lost (0.073 against 0.061), so the setting is uniform.
+- A miss budget (the best missing expert is always loaded), protecting the top 3 experts, and a preference on the weights in place of the logits: on the same line of accuracy against reads, or slightly worse.
+- Cache policies that learn from the router scores of all 512 experts: 77 misses per token against 74 today and 44 with perfect knowledge (`tools/cachelab.py`).
+- Perfect prediction inside a token would end just under 25 tok/s at 91 MB per token, so fewer reads matter more than earlier ones.
 
 Perplexity on human-written maths, code and questions (5 pieces of 1,024 tokens): IQ2_XXS 3.16, IQ2_S **2.79**.
 
@@ -27,7 +36,7 @@ Perplexity on human-written maths, code and questions (5 pieces of 1,024 tokens)
 - Routing preference `d = 0.8` on IQ2_XXS, 359 tokens: KL 0.0026, same top token 98.6%, perplexity x1.009, SSD reads 151 to 59 MB per token.
 - Strict quiz of 22 questions, with thinking and a limit of 4,000 tokens: IQ2_S 22 right on the first port and 22 right after the early loading was added (21.1 tok/s over 10,387 tokens), IQ2_XXS 21. Flash-Next got 20 without thinking and a limit of 1,500, so it is not directly comparable. Twenty-two questions are a check for damage, not a benchmark.
 - A 0.46 GB DFlash2 draft kept the text identical but does not pay: with the current engine 21.5 tok/s at 9.0 GB, while the same memory spent on the expert cache gives 23.4.
-- Prompts on IQ2_S: 43 tokens in 3.0 s, 574 in 7.3 s, 26 in 2.2 s (12.5, 10.2 and 2.7 s before the split at the last user message was dropped and pieces of 8 to 31 tokens went to the GPU). KL of the GPU path for 31 tokens: 0.00009.
+- Prompts on IQ2_S: 2,448 tokens in 14.3 s (25.8 s at first, 18.6 s with blocks of 3,072 tokens), about half of it SSD reads. KL of a block of 360 tokens against single steps of 3: 0.00009.
 
 ## Results on Qwen3.8-Flash-Next
 
@@ -61,6 +70,8 @@ Qwen4-35B-A3B, GSQ-RCO IQ3_XXS, reached 25.5 tok/s on the three short prompts.
 | `LLAMA_DRAFT_RESERVE_BLOCK=1`, `LLAMA_LAYER_INP_EARLY=1` | Smaller compute buffers with a DFlash draft. Together with the next row, Flash-Next went from 8.8 to 7.9 GB peak (one topic). |
 | `LLAMA_MOE_PROMPT_DIRECT=1`, `LLAMA_MOE_CACHE_WORKER_BUF=1`, `LLAMA_CPU_COMPUTE_RELEASE=1` | Reads prompt experts straight into shared memory and drops temporary buffers: 9.0 to 8.3 GB peak on Mistral IQ2_S, same text. |
 | `LLAMA_MOE_CACHE_LEND_GROUPS=1`, `LLAMA_MOE_CACHE_LEND_NO_CLEAR=1` | Lends the prompt compute buffer to many expert groups, so that all layers get about the same share. One group used to get all of it. |
+| `GGML_METAL_BIN_FLAT=1`, `GGML_METAL_HC_PROMPT=1`, `LLAMA_HC_UPDATE_LAST=1`, `GGML_METAL_IQ_MM=1`, `GGML_METAL_GDN_BLOCK=1`, `LLAMA_GDP_CONV_COLS=1`, `LLAMA_GDP_STEPS=1`, `GGML_METAL_BF16_FULL=1` | About 40% less GPU time while reading prompts. |
+| `LLAMA_MOE_CACHE_BIAS_SCALE`, `LLAMA_MOE_CACHE_MISS_BUDGET`, `LLAMA_MOE_CACHE_BUDGET_RANK`, `LLAMA_MOE_CACHE_BIAS_MODE` | Experiments with the routing preference, off: see above. |
 | `LLAMA_MOE_CACHE_EARLY_DEFER=1`, `GGML_METAL_CHUNK_FIRST=16` | The GPU starts the attention at once, the expert lookup runs next to it. |
 | `LLAMA_MOE_CACHE_EARLY=1`, `LLAMA_MOE_CACHE_EARLY_SKIP=1`, `LLAMA_MOE_CACHE_EARLY_PHASES=1` | NemoChonk picks its experts before the attention, so their reads start there, without guessing. Cached experts run while missing ones load. |
 | `GGML_METAL_IQ_MMA=1`, `GGML_METAL_IQ_SHARE=1`, `GGML_METAL_IQ_PARTS=1` | Faster steps of 3 to 8 rows, an expert shared by several tokens is computed once. |

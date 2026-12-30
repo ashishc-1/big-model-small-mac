@@ -13,7 +13,7 @@ try:
         except Exception: time.sleep(0.5)
     words = post('/tokenize', {'content': open(R + '/README.md').read()})['tokens']
     for n in [int(x) for x in os.environ.get('SIZES', '1,2,5,8,27,30,31,32,33,34,35,36,37,40,63,64,65,68').split(',')]:
-        try: r = post('/completion', {'prompt': words[n*3:n*3 + n], 'n_predict': 8, 'temperature': 0, 'cache_prompt': False})
+        try: r = post('/completion', {'prompt': (words*3)[n*3:n*3 + n], 'n_predict': 8, 'temperature': 0, 'cache_prompt': False})
         except Exception as e: bad = f'{n} tokens: {type(e).__name__}'; break
         assert r['timings']['prompt_n'] == n, r['timings']; out[n] = r['content']
 finally:
