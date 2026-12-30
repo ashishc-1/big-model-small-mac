@@ -1,0 +1,64 @@
+import SwiftUI
+
+final class Delegate: NSObject, NSApplicationDelegate {
+    var engine: Engine?
+    func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true } // closing the window gives the memory back
+    func applicationWillTerminate(_ n: Notification) { MainActor.assumeIsolated { engine?.stopProcess() } }
+}
+
+@main struct LocalLLM: App {
+    @NSApplicationDelegateAdaptor(Delegate.self) private var delegate
+    @State private var engine = Engine()
+    @State private var store = Store()
+    @AppStorage("loadAtStart") private var loadAtStart = true
+
+    var body: some Scene {
+        Window("Local LLM", id: "main") {
+            NavigationSplitView { Sidebar().navigationSplitViewColumnWidth(min: 200, ideal: 235, max: 330) } detail: { ChatView() }
+                .frame(minWidth: 640, minHeight: 440)
+                .environment(engine).environment(store)
+                .onAppear { delegate.engine = engine; if loadAtStart { Task { _ = await engine.wake() } } }
+        }
+        .defaultSize(width: 1040, height: 720)
+        .commands {
+            CommandGroup(replacing: .newItem) { Button("New Chat") { store.newChat() }.keyboardShortcut("n") }
+            CommandMenu("Model") {
+                Button("Start") { Task { _ = await engine.wake() } }.keyboardShortcut("r").disabled(engine.state == .ready || engine.state == .loading)
+                Button("Shut Down") { store.stop(); engine.sleep() }.keyboardShortcut("r", modifiers: [.command, .shift]).disabled(engine.state != .ready && engine.state != .loading)
+                Divider(); Button("Show Log") { NSWorkspace.shared.open(Engine.log) }
+            }
+        }
+        Settings { SettingsView().environment(engine) }
+    }
+}
+
+struct SettingsView: View {
+    @Environment(Engine.self) private var engine
+    @AppStorage("model") private var model = "mistral"
+    @AppStorage("cache") private var cache = 2500
+    @AppStorage("sleepAfter") private var sleepAfter = 0
+    @AppStorage("loadAtStart") private var loadAtStart = true
+    @AppStorage("instructions") private var instructions = ""
+    @AppStorage("root") private var root = ""
+    @State private var picking = false
+    @State private var changed = false
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("Model", selection: $model) { ForEach(Engine.available) { Text("\($0.name): \($0.detail.lowercased())").tag($0.id) } }
+                Picker("Memory", selection: $cache) { Text("Light, about 7 GB").tag(1500); Text("Balanced, about 8 GB").tag(2500); Text("Fast, about 9 GB").tag(3500) }.disabled(model == "flash")
+                if changed, engine.state == .ready { HStack { Text("Takes effect when the model starts again.").foregroundStyle(.secondary); Spacer(); Button("Restart Now") { engine.sleep(); changed = false; Task { _ = await engine.wake() } }.disabled(engine.generating) } }
+            }
+            Section {
+                Toggle("Start the model when the app opens", isOn: $loadAtStart)
+                Picker("Shut the model down", selection: $sleepAfter) { Text("Only when I do it").tag(0); Text("After 15 idle minutes").tag(15); Text("After 1 idle hour").tag(60) }
+            }
+            Section("Instructions for every chat") { TextEditor(text: $instructions).font(.body).frame(height: 84).scrollContentBackground(.hidden).accessibilityLabel("Instructions for every chat") }
+            Section { LabeledContent("Model folder") { HStack { Text(Engine.root?.path(percentEncoded: false) ?? "Not found").foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle); Button("Choose…") { picking = true } } } }
+        }
+        .formStyle(.grouped).frame(width: 520).fixedSize(horizontal: false, vertical: true)
+        .onChange(of: model) { changed = true }.onChange(of: cache) { changed = true }
+        .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { if case .success(let u) = $0 { root = u.path(percentEncoded: false).replacingOccurrences(of: "/$", with: "", options: .regularExpression) } }
+    }
+}

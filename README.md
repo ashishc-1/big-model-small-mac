@@ -7,23 +7,24 @@ The always-used weights stay in memory and the experts stream from the SSD, thro
 
 ## Mistral 5 Nano (current main model)
 
-Mistral 5 Nano, also published as NemoChonk Nano 95B-A7B Preview, in the [GSQ-RCO builds of ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF). It uses 10 of 512 experts per layer, so it streams from the SSD like Flash-Next. No draft model, temperature 0, routing preference 0.8, mixed topics:
+Mistral 5 Nano, also published as NemoChonk Nano 95B-A7B Preview, in the [GSQ-RCO builds of ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF). It uses 10 of 512 experts per layer, so it streams from the SSD like Flash-Next. No draft model, temperature 0, routing preference 0.8, five mixed topics, 600 tokens, nothing else running, IQ2_S build:
 
-| Build and engine | Expert cache | Speed | Peak memory |
-|---|---:|---:|---:|
-| IQ2_XXS, first port | 3000 MiB | 19.3 tok/s | 7.2 GB |
-| IQ2_S, first port | 3000 MiB | 16.7 tok/s | 8.0 GB |
-| IQ2_S, even lending and new kernels | 1200 MiB | 16.8 tok/s | **6.1 GB** |
-| IQ2_S, even lending and new kernels (`./llm`) | 2000 MiB | **18.3 tok/s** (900 tokens, five topics) | 7.1 GB |
+| Expert cache | Speed | Peak memory |
+|---|---:|---:|
+| 1500 MiB (two topics) | 19.8 tok/s | 6.9 GB |
+| **2500 MiB (default)** | **21.2 tok/s** | **8.0 GB** |
+| 3500 MiB | 22.7 tok/s | 8.8 GB |
+
+The first port ran at 16.7 tok/s with 8.0 GB. Early expert loading gives 6% of the gain (19.9 to 21.2 tok/s at 2500 MiB).
 
 Perplexity on human-written maths, code and questions (5 pieces of 1,024 tokens): IQ2_XXS 3.16, IQ2_S **2.79**.
 
-- `--spec-type ngram-simple` with 6 and 6 tokens copies from the context without a draft model: an edit task went from 18.0 to 25.1 tok/s, ordinary writing did not change, same text.
-- A follow-up message of 28 tokens starts after 0.8 s (1.9 s before), one of 85 tokens after 2.4 s (3.2 s).
+- `--spec-type ngram-simple` with 6 and 6 tokens copies from the context without a draft model: an edit task runs at 29 tok/s, ordinary writing did not change.
+- A follow-up message of 28 tokens starts after 0.7 s (1.9 s before), one of 85 tokens after 2.4 s (3.2 s).
 - The new kernels against the old ones: KL 0.00002 at 3 rows, below 0.00001 at 1 row.
 - The lookahead gives the same text as without it on three prompts (routing preference off, temperature 0).
 - Routing preference `d = 0.8` on IQ2_XXS, 359 tokens: KL 0.0026, same top token 98.6%, perplexity x1.009, SSD reads 151 to 59 MB per token.
-- Strict quiz of 22 questions, with thinking and a limit of 4,000 tokens: IQ2_S 22 right (16.6 tok/s over 14,042 tokens), IQ2_XXS 21 right (18.5 tok/s over 15,738). Flash-Next got 20 without thinking and a limit of 1,500, so it is not directly comparable.
+- Strict quiz of 22 questions, with thinking and a limit of 4,000 tokens: IQ2_S 22 right on the first port and 22 right on the current engine (21.1 tok/s over 10,387 tokens), IQ2_XXS 21. Flash-Next got 20 without thinking and a limit of 1,500, so it is not directly comparable. Twenty-two questions are a check for damage, not a benchmark.
 - A 0.46 GB DFlash2 draft kept the text identical but was not faster on IQ2_XXS before the new kernels (18.3 against 19.3 tok/s) and took 1.4 GB more.
 - Prompts on IQ2_S: 43 tokens in 3.0 s, 574 in 7.3 s, 26 in 2.2 s (12.5, 10.2 and 2.7 s before the split at the last user message was dropped and pieces of 8 to 31 tokens went to the GPU). KL of the GPU path for 31 tokens: 0.00009.
 
@@ -59,7 +60,11 @@ Qwen4-35B-A3B, GSQ-RCO IQ3_XXS, reached 25.5 tok/s on the three short prompts.
 | `LLAMA_DRAFT_RESERVE_BLOCK=1`, `LLAMA_LAYER_INP_EARLY=1` | Smaller compute buffers with a DFlash draft. Together with the next row, Flash-Next went from 8.8 to 7.9 GB peak (one topic). |
 | `LLAMA_MOE_PROMPT_DIRECT=1`, `LLAMA_MOE_CACHE_WORKER_BUF=1`, `LLAMA_CPU_COMPUTE_RELEASE=1` | Reads prompt experts straight into shared memory and drops temporary buffers: 9.0 to 8.3 GB peak on Mistral IQ2_S, same text. |
 | `LLAMA_MOE_CACHE_LEND_GROUPS=1`, `LLAMA_MOE_CACHE_LEND_NO_CLEAR=1` | Lends the prompt compute buffer to many expert groups, so that all layers get about the same share. One group used to get all of it. |
-| `GGML_SCHED_EXPERT_ARENA=1` | Experimental, off: one shared area for the expert copies of a prompt. |
+| `LLAMA_MOE_CACHE_EARLY=1`, `LLAMA_MOE_CACHE_EARLY_SKIP=1`, `LLAMA_MOE_CACHE_EARLY_PHASES=1` | NemoChonk picks its experts before the attention, so their reads start there, without guessing. Cached experts run while missing ones load. |
+| `GGML_METAL_IQ_MMA=1`, `GGML_METAL_IQ_SHARE=1`, `GGML_METAL_IQ_PARTS=1` | Faster steps of 3 to 8 rows, an expert shared by several tokens is computed once. |
+| `GGML_METAL_EVENT_SYNC=1` | Waits for the GPU on a shared event: shorter gaps between CPU and GPU work. |
+| `LLAMA_ROUTER_BF16=1` | Keeps router matrices in 16 bits when that loses nothing. |
+| `GGML_SCHED_EXPERT_ARENA=1` | On for Mistral with prompt blocks of 3,072 tokens: one shared area for the expert copies of a prompt. |
 | `GGML_METAL_IQ_FAST=1`, `GGML_METAL_IQ_ACT=1` | Faster few-row kernels for IQ1 to IQ4_XS, with the squared ReLU inside the up projection. |
 | `GGML_METAL_HC_FUSE=1`, `GGML_METAL_SSM_CONV_ROWS=1`, `GGML_METAL_GDN_SKIP_PAD=1`, `GGML_METAL_TOPK_CACHE_SIG=1` | Cheaper hyper-connection, convolution, delta-net and router steps. |
 | `LLAMA_SERVER_SHORT_PROMPT=100` | Reads the last 100 or fewer new tokens of a prompt in 7-token pieces through the expert cache. |
@@ -105,6 +110,14 @@ cmake -B build-arm -DCMAKE_BUILD_TYPE=Release -DGGML_METAL_EMBED_LIBRARY=ON && c
 [ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) and
 [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF).
 Flash-Next also goes through `tools/hc_to_q8.py`, which stores its 16-bit hyper-connection matrices as Q8_0.
+
+## Mac app
+
+`app/build.sh` builds `Local LLM.app`, a native chat app (SwiftUI, no web view, about 95 MB of memory next to the model). It needs Xcode or its command line tools, the engine in `engine/app` and a model in `models/`.
+
+- One button starts the model and shuts it down. Shutting down, closing the window or a crash of the app frees all of the model's memory.
+- Chats with streaming, collapsible thinking, tables, code blocks, simple maths, search, text and PDF attachments, three thinking levels and three memory sizes.
+- Chats are JSON files in `~/Library/Application Support/LocalLLM`. The server listens on 127.0.0.1 only, on a random port with a random key.
 
 ## Tools
 
