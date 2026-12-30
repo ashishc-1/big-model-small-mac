@@ -13,12 +13,12 @@ Mistral 5 Nano, also published as NemoChonk Nano 95B-A7B Preview, in the [GSQ-RC
 |---|---:|---:|---:|---:|---:|---:|
 | 0 (exact) | | about 200 MB | | | 3.568 | 2.553 |
 | 0.8 | 2500 MiB | 91 MB | 21.9 tok/s | 8.2 GB | -0.8% | +0.1% |
-| **1.2 (default)** | 2500 MiB | 68 MB | **24.8 tok/s** | **8.1 GB** | +1.0% | -0.6% |
-| 1.6 (fast mode) | 2500 MiB | 53 MB | 26.6 tok/s | 8.2 GB | +0.9% | +1.1% |
-| 1.6 (fast mode) | 3500 MiB | 45 MB | 27.4 tok/s | 9.1 GB | | |
+| **1.2 (default)** | 2500 MiB | 68 MB | **26.0 tok/s** | **8.0 GB** | +1.0% | -0.6% |
+| 1.6 (fast mode) | 2500 MiB | 54 MB | 27.6 tok/s | 8.0 GB | +0.9% | +1.1% |
+| 1.6 (fast mode) | 3500 MiB | 45 MB | 29.2 tok/s | 9.0 GB | | |
 | 2.4 (not offered) | 2500 MiB | 35 MB | 28.9 tok/s | 7.8 GB | +6.6% | +5.0% |
 
-The first port ran at 16.7 tok/s with 8.0 GB. Both texts are 900 tokens of human-written maths, code and exam questions that change topic often, read in steps of 3 tokens. SSD reads are from the speed runs, except the first row.
+Rows 1.2 and 1.6 are with the newest engine and `--spec-type ngram-simple` as in the app, 0.8 and 2.4 with the one before it. The first port ran at 16.7 tok/s with 8.0 GB. Both texts are 900 tokens of human-written maths, code and exam questions that change topic often, read in steps of 3 tokens. SSD reads are from the speed runs, except the first row.
 
 What did not hold up:
 
@@ -70,6 +70,8 @@ Qwen4-35B-A3B, GSQ-RCO IQ3_XXS, reached 25.5 tok/s on the three short prompts.
 | `LLAMA_DRAFT_RESERVE_BLOCK=1`, `LLAMA_LAYER_INP_EARLY=1` | Smaller compute buffers with a DFlash draft. Together with the next row, Flash-Next went from 8.8 to 7.9 GB peak (one topic). |
 | `LLAMA_MOE_PROMPT_DIRECT=1`, `LLAMA_MOE_CACHE_WORKER_BUF=1`, `LLAMA_CPU_COMPUTE_RELEASE=1` | Reads prompt experts straight into shared memory and drops temporary buffers: 9.0 to 8.3 GB peak on Mistral IQ2_S, same text. |
 | `LLAMA_MOE_CACHE_LEND_GROUPS=1`, `LLAMA_MOE_CACHE_LEND_NO_CLEAR=1` | Lends the prompt compute buffer to many expert groups, so that all layers get about the same share. One group used to get all of it. |
+| `GGML_METAL_ENCODE_AHEAD=1`, `LLAMA_ONE_OUTPUT=1`, `LLAMA_GDP_ONE=1` | One-token steps: the next GPU work is encoded before it is needed, and the recurrent layers skip copies and padding. |
+| `LLAMA_MIN_P_FIRST=1` | Sampling cuts by `min_p` before it sorts 262,144 logits: 0.04 ms per token in place of 0.48. |
 | `GGML_METAL_BIN_FLAT=1`, `GGML_METAL_HC_PROMPT=1`, `LLAMA_HC_UPDATE_LAST=1`, `GGML_METAL_IQ_MM=1`, `GGML_METAL_GDN_BLOCK=1`, `LLAMA_GDP_CONV_COLS=1`, `LLAMA_GDP_STEPS=1`, `GGML_METAL_BF16_FULL=1` | About 40% less GPU time while reading prompts. |
 | `LLAMA_MOE_CACHE_BIAS_SCALE`, `LLAMA_MOE_CACHE_MISS_BUDGET`, `LLAMA_MOE_CACHE_BUDGET_RANK`, `LLAMA_MOE_CACHE_BIAS_MODE` | Experiments with the routing preference, off: see above. |
 | `LLAMA_MOE_CACHE_EARLY_DEFER=1`, `GGML_METAL_CHUNK_FIRST=16` | The GPU starts the attention at once, the expert lookup runs next to it. |
