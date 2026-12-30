@@ -17,7 +17,7 @@ index 2c8434b..f9520bd 100644
      GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
  
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 2e7e0ed..628e333 100644
+index 2e7e0ed..13c6e2d 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -1193,6 +1193,7 @@ struct ggml_backend_sched_split_input {
@@ -49,10 +49,68 @@ index 2e7e0ed..628e333 100644
                          split_input_id = n_inputs;
                      }
                      // inputs of nodes that are not computed (e.g. the unselected branches of ggml_build_forward_select)
-@@ -2050,6 +2056,19 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -2026,11 +2032,51 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+     }
+     const int n_scratch_nodes = (int) scratch_pending.size();
+ 
++    // local addition: GGML_SCHED_EXPERT_ARENA=1 puts the device copies of host experts of all splits in the same place
++    // they have different sizes, so without it a large one does not fit where a smaller one was, and the compute buffer grows by up to its size
++    // with read-ahead, a copy is in use from n_ahead splits before its split on, so n_ahead + 1 places take turns
++    static const bool env_arena = getenv("GGML_SCHED_EXPERT_ARENA") && atoi(getenv("GGML_SCHED_EXPERT_ARENA"));
++    std::vector<ggml_tensor *> arenas;
++    if (env_arena && sched->n_copies == 1) {
++        const size_t n_arenas = 1 + (sched->callback_ahead != NULL ? sched->n_ahead : 0);
++        std::vector<struct ggml_tensor *> copies;
++        std::vector<int> backend_ids;
++        for (int i = 0; i < sched->n_splits; i++) {
++            const struct ggml_backend_sched_split * split = &sched->splits[i];
++            const struct ggml_tensor * first = split->graph.n_nodes > 0 ? split->graph.nodes[0] : NULL;
++            for (int j = 0; j < split->n_inputs; j++) {
++                if (first != NULL && first->op == GGML_OP_MUL_MAT_ID && split->inputs[j].is_split_copy && first->src[0] == split->inputs[j].copy) {
++                    copies.push_back(split->inputs[j].copy);
++                    backend_ids.push_back(split->backend_id);
++                }
++            }
++        }
++        // on one device, and not for a few copies: the place stays allocated for the whole graph
++        const bool one_device = std::all_of(backend_ids.begin(), backend_ids.end(), [&](int id) { return id == backend_ids[0]; });
++        if (one_device && copies.size() > n_arenas) {
++            for (size_t a = 0; a < n_arenas; a++) {
++                size_t size = 0;
++                for (size_t k = a; k < copies.size(); k += n_arenas) {
++                    size = std::max(size, ggml_backend_buft_get_alloc_size(sched->bufts[backend_ids[0]], copies[k]));
++                }
++                struct ggml_tensor * t = ggml_new_tensor_1d(sched->ctx, GGML_TYPE_I8, (int64_t) size);
++                ggml_format_name(t, "expert arena %zu", a);
++                ggml_set_output(t); // never freed within the graph
++                tensor_backend_id(t) = backend_ids[0];
++                for (size_t k = a; k < copies.size(); k += n_arenas) {
++                    copies[k]->view_src  = t;
++                    copies[k]->view_offs = 0;
++                }
++                arenas.push_back(t);
++            }
++        }
++    }
++
+     int total_inputs = sched->n_graph_inputs;
+     for (int i = 0; i < sched->n_splits; i++) {
+         total_inputs += sched->splits[i].n_inputs;
+     }
+-    int graph_size = std::max(graph->n_nodes, graph->n_leafs) + total_inputs * 2 * sched->n_copies + n_dep_nodes + n_scratch_nodes;
++    int graph_size = std::max(graph->n_nodes, graph->n_leafs) + total_inputs * 2 * sched->n_copies + n_dep_nodes + n_scratch_nodes + (int) arenas.size();
+ 
+     // remember the actual graph_size for performing reallocation checks later
+     sched->prev_graph_size = sched->graph_size;
+@@ -2050,6 +2096,24 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
  
      int n_dep_nodes_added = 0;
  
++    for (struct ggml_tensor * t : arenas) {
++        sched->node_backend_ids[graph_copy->n_nodes] = tensor_backend_id(t);
++        graph_copy->nodes[graph_copy->n_nodes++] = t;
++    }
++
 +    // the host experts that start split i, their copy is only used by this split
 +    const int n_ahead = sched->callback_ahead != NULL && sched->n_copies == 1 ? sched->n_ahead : 0;
 +    if (n_ahead > 0) {
@@ -69,7 +127,7 @@ index 2e7e0ed..628e333 100644
      for (int i = 0; i < sched->n_splits; i++) {
          struct ggml_backend_sched_split * split = &sched->splits[i];
  
-@@ -2068,10 +2087,24 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -2068,10 +2132,24 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
              graph_copy->nodes[graph_copy->n_nodes++] = input_dep;
  
              // add a dependency to the input copy so that it is allocated at the start of the split
@@ -94,7 +152,7 @@ index 2e7e0ed..628e333 100644
          for (int j = split->i_start; j < split->i_end; j++) {
              // add the scratch tensors first so that they are allocated before this node is computed
              if (!scratch_pending.empty()) {
-@@ -2410,10 +2443,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2410,10 +2488,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          // after the copies above, which may read host memory reused by the copies of the next split
          // before the weights, whose copy callback may queue large uploads
          ggml_backend_sched_prefetch_inputs(sched, split_id);
@@ -107,7 +165,7 @@ index 2e7e0ed..628e333 100644
              }
          }
  
-@@ -2461,6 +2496,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2461,6 +2541,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
              ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
          }
  
@@ -126,7 +184,7 @@ index 2e7e0ed..628e333 100644
          prev_backend_id = split_backend_id;
      }
  
-@@ -2768,6 +2815,13 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
+@@ -2768,6 +2860,13 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
      sched->callback_realloc_user_data = user_data;
  }
  
@@ -140,11 +198,28 @@ index 2e7e0ed..628e333 100644
  int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {
      GGML_ASSERT(sched);
      return sched->n_splits;
+diff --git a/ggml/src/ggml-metal/CMakeLists.txt b/ggml/src/ggml-metal/CMakeLists.txt
+index f64b4f2..8ce0f19 100644
+--- a/ggml/src/ggml-metal/CMakeLists.txt
++++ b/ggml/src/ggml-metal/CMakeLists.txt
+@@ -55,6 +55,7 @@ set(METALLIB_KERNEL_SOURCES
+     kernels/fa_vec_q8_0.metal
+     kernels/mul_mv.metal
+     kernels/mul_mv_mma.metal
++    kernels/mul_mv_iq.metal
+     kernels/mul_mm.metal
+     kernels/mul_mm_tensor.metal
+     kernels/quantize.metal
 diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
-index 6c6237a..389823c 100644
+index 6c6237a..e0d1667 100644
 --- a/ggml/src/ggml-metal/ggml-metal-common.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
-@@ -5,6 +5,10 @@
+@@ -1,10 +1,15 @@
+ #include "ggml-metal-common.h"
+ #include "ggml-metal-fusion.h"
++#include "ggml-metal-impl.h"
+ 
+ #include "ggml.h"
  #include "ggml-impl.h"
  #include "ggml-backend-impl.h"
  
@@ -155,7 +230,65 @@ index 6c6237a..389823c 100644
  #include <vector>
  
  // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
-@@ -626,3 +630,211 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
+@@ -164,6 +169,57 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
+         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
+ }
+ 
++// local addition: GGML_METAL_IQ_FAST=1 uses the kernels of mul_mv_iq.metal for a few rows of src1
++bool ggml_metal_op_mul_mat_use_iq(const struct ggml_tensor * op) {
++    static const bool enabled = getenv("GGML_METAL_IQ_FAST") && atoi(getenv("GGML_METAL_IQ_FAST"));
++    if (!enabled) {
++        return false;
++    }
++
++    const ggml_tensor * src0 = op->src[0];
++    const ggml_tensor * src1 = op->src[1];
++
++    // the most rows of a MUL_MAT at which they beat the few-row MMA kernels, measured on an M2 Pro
++    int rows_max = 4;
++
++    switch (src0->type) {
++        case GGML_TYPE_IQ1_S:
++        case GGML_TYPE_IQ1_M:
++        case GGML_TYPE_IQ3_S:
++            rows_max = 3;
++            break;
++        case GGML_TYPE_IQ2_XXS:
++        case GGML_TYPE_IQ2_XS:
++        case GGML_TYPE_IQ2_S:
++        case GGML_TYPE_IQ3_XXS:
++            break;
++        case GGML_TYPE_IQ4_XS:
++            // with one row only large matrices gain
++            if (op->op == GGML_OP_MUL_MAT_ID || (src1->ne[1] == 1 && src0->ne[1] < 16384)) {
++                return false;
++            }
++            break;
++        default:
++            return false;
++    }
++
++    const bool is_id = op->op == GGML_OP_MUL_MAT_ID;
++
++    if (is_id ? src1->ne[3] != 1 || src0->ne[3] != 1 : src1->ne[1] > rows_max || ggml_nrows(src1) != src1->ne[1] || src0->ne[2] != 1 || src0->ne[3] != 1) {
++        return false;
++    }
++
++    // whole threadgroups of rows, and aligned float4 loads. the rows of a block format start at any even address
++    const int64_t rows = (is_id || src1->ne[1] == 1 ? 2 : 1)*N_R0_IQ_FAST*N_SG_IQ_FAST;
++
++    return src0->ne[1] % rows == 0 && src0->ne[1] > 0 && src1->ne[1] > 0 &&
++        src0->nb[0] == ggml_type_size(src0->type) && ((uintptr_t) src0->data) % 2 == 0 &&
++        src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float) &&
++        ((uintptr_t) src1->data) % 16 == 0 && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 &&
++        op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
++        ggml_get_src_scale(op, 0) == nullptr;
++}
++
+ bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op) {
+     return ggml_metal_op_mul_mat_mma_type_supported(op) && op->src[1]->type == GGML_TYPE_F32;
+ }
+@@ -626,3 +682,211 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
          }
      }
  }
@@ -368,10 +501,10 @@ index 6c6237a..389823c 100644
 +    return true;
 +}
 diff --git a/ggml/src/ggml-metal/ggml-metal-common.h b/ggml/src/ggml-metal/ggml-metal-common.h
-index c86d92b..da07154 100644
+index c86d92b..0264be5 100644
 --- a/ggml/src/ggml-metal/ggml-metal-common.h
 +++ b/ggml/src/ggml-metal/ggml-metal-common.h
-@@ -50,6 +50,13 @@ bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const struct ggml_tensor * ten
+@@ -50,12 +50,20 @@ bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const struct ggml_tensor * ten
  //       if it proves to work well, we can start using it for other backends in the future
  void ggml_graph_optimize(struct ggml_cgraph * gf);
  
@@ -385,6 +518,13 @@ index c86d92b..da07154 100644
  // mat-mat vs mat-vec dispatch; used by both supports_op and ggml_metal_op_mul_mat*
  bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_tg_mem);
  bool ggml_metal_op_mul_mat_use_mm   (const struct ggml_tensor * op, bool has_simdgroup_mm);
+ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm);
+ 
+ bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
++bool ggml_metal_op_mul_mat_use_iq     (const struct ggml_tensor * op); // local addition: MUL_MAT and MUL_MAT_ID, see mul_mv_iq.metal
+ bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
+ 
+ // the few-row MMA kernel for a src0 type and rt src1 tiles: per 32-weight block (q4_0, q8_0 with one tile), q5_K, or the generic 64-weight chunk kernel
 diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
 index b350677..f6c2d4c 100644
 --- a/ggml/src/ggml-metal/ggml-metal-context.m
@@ -548,7 +688,7 @@ index b350677..f6c2d4c 100644
              return GGML_STATUS_SUCCESS;
          }
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
-index bc07848..db2941f 100644
+index bc07848..55546c0 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
 @@ -7,6 +7,7 @@
@@ -559,6 +699,24 @@ index bc07848..db2941f 100644
  #include <memory>
  #include <string>
  #include <unordered_map>
+@@ -619,7 +620,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
+ }
+ 
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv(
+-        ggml_metal_library_t lib, const ggml_tensor * op, int32_t nc, bool use_silu) {
++        ggml_metal_library_t lib, const ggml_tensor * op, int32_t nc, bool use_silu, bool rows) {
+     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
+     GGML_ASSERT(op->src[1]->type == GGML_TYPE_F32);
+ 
+@@ -632,7 +633,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv(
+     const char * suffix = "";
+ 
+     if (op->src[1]->ne[0] % 4 == 0) {
+-        suffix = "_4";
++        suffix = rows ? "_rows_4" : "_4";
+     }
+ 
+     snprintf(base, 256, "kernel_ssm_conv_%s_%s%s", ggml_type_name(op->src[0]->type), ggml_type_name(op->src[1]->type), suffix);
 @@ -943,8 +944,14 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(ggml_metal_library_t lib, const ggml_tensor * op, bool add) {
      ggml_metal_mma_tiling tiling = ggml_metal_op_mul_mat_mma_tiling(op);
@@ -622,16 +780,82 @@ index bc07848..db2941f 100644
  
          res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
  
-@@ -1907,6 +1933,29 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe(
+@@ -1700,6 +1726,65 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
      return res;
  }
  
-+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_cache(ggml_metal_library_t lib, int32_t n_expert, int32_t top_k, bool ids_only, bool copy_ids) {
++// local addition: kernel_hc_read_f32 and kernel_hc_write_f32
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc(ggml_metal_library_t lib, const char * name) {
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++
++    return res;
++}
++
++// local addition: the kernels of mul_mv_iq.metal, for the ops that pass ggml_metal_op_mul_mat_use_iq
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_iq(ggml_metal_library_t lib, const ggml_tensor * op, bool act) {
++    char base[256];
++    char name[256];
++
++    const ggml_type type = op->src[0]->type;
++
++    int nt = 1; // rows of src1
++    if (op->op == GGML_OP_MUL_MAT_ID) {
++        snprintf(base, 256, "kernel_mul_mv_id_iq_%s", ggml_type_name(type));
++    } else {
++        nt = (int) op->src[1]->ne[1];
++        snprintf(base, 256, "kernel_mul_mv_iq_%s_%d", ggml_type_name(type), nt);
++    }
++    snprintf(name, 256, "%s_act=%d", base, act);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        ggml_metal_cv_t cv = ggml_metal_cv_init();
++
++        ggml_metal_cv_set_bool(cv, act, FC_MUL_MV_IQ + 0);
++
++        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
++
++        ggml_metal_cv_free(cv);
++    }
++
++    // the tables: weights, codes, and the sign bits
++    size_t smem = 0;
++    switch (type) {
++        case GGML_TYPE_IQ2_XXS: smem = 5184 + 1024 + 128; break;
++        case GGML_TYPE_IQ2_XS:  smem = 5184 + 2048 + 128; break;
++        case GGML_TYPE_IQ2_S:   smem = 5184 + 4096;       break;
++        case GGML_TYPE_IQ3_XXS: smem = 1024 + 128;        break;
++        case GGML_TYPE_IQ3_S:   smem = 2048;              break;
++        case GGML_TYPE_IQ1_S:
++        case GGML_TYPE_IQ1_M:   smem = 336 + 4096;        break;
++        case GGML_TYPE_IQ4_XS:  smem = 512;               break;
++        default: GGML_ABORT("not implemented");
++    }
++
++    res.nr0  = (nt == 1 ? 2 : 1)*N_R0_IQ_FAST; // rows of src0 per simdgroup
++    res.nr1  = nt;
++    res.nsg  = N_SG_IQ_FAST;
++    res.smem = smem;
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax(ggml_metal_library_t lib, const ggml_tensor * op) {
+     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
+     GGML_ASSERT(ggml_is_contiguous_1(op->src[0]));
+@@ -1907,6 +1992,30 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe(
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_cache(ggml_metal_library_t lib, int32_t n_expert, int32_t top_k, bool ids_only, bool copy_ids, bool sig) {
 +    char base[256];
 +    char name[256];
 +
 +    snprintf(base, 256, "kernel_topk_cache_f32");
-+    snprintf(name, 256, "%s_n_expert=%d_top_k=%d_ids_only=%d_copy_ids=%d", base, n_expert, top_k, ids_only ? 1 : 0, copy_ids ? 1 : 0);
++    snprintf(name, 256, "%s_n_expert=%d_top_k=%d_ids_only=%d_copy_ids=%d_sig=%d", base, n_expert, top_k, ids_only ? 1 : 0, copy_ids ? 1 : 0, sig ? 1 : 0);
 +
 +    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
 +    if (!res.pipeline) {
@@ -640,6 +864,7 @@ index bc07848..db2941f 100644
 +        ggml_metal_cv_set_int32(cv, top_k,     FC_TOPK_MOE + 2);
 +        ggml_metal_cv_set_bool (cv, ids_only,  FC_TOPK_MOE + 5);
 +        ggml_metal_cv_set_bool (cv, copy_ids,  FC_TOPK_MOE + 6);
++        ggml_metal_cv_set_bool (cv, sig,       FC_TOPK_MOE + 7);
 +
 +        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 +
@@ -653,19 +878,49 @@ index bc07848..db2941f 100644
      char base[256];
      char name[256];
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
-index f48867d..cbdb73e 100644
+index f48867d..0878d83 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.h
 +++ b/ggml/src/ggml-metal/ggml-metal-device.h
-@@ -158,6 +158,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rad
+@@ -130,7 +130,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask        (ggml_metal_library_t lib, const struct ggml_tensor * op, bool fill, bool has_score, bool has_blocks, bool has_extra, bool vec);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv          (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t nc, bool use_silu);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv          (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t nc, bool use_silu, bool rows);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched  (ggml_metal_library_t lib, const struct ggml_tensor * op, int ssm_conv_bs, int32_t nc, bool use_silu);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan          (ggml_metal_library_t lib, const struct ggml_tensor * op, bool tail);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan_ssd_mma  (ggml_metal_library_t lib, const struct ggml_tensor * op);
+@@ -146,6 +146,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_zero    (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc                (ggml_metal_library_t lib, const char * name);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_iq         (ggml_metal_library_t lib, const struct ggml_tensor * op, bool act);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax            (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_part       (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_final      (ggml_metal_library_t lib);
+@@ -158,6 +160,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rad
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_merge       (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe          (ggml_metal_library_t lib, int32_t n_expert, int32_t top_k, bool with_norm, int32_t gating, bool pbias);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce        (ggml_metal_library_t lib, int32_t n_expert_used);
-+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_cache        (ggml_metal_library_t lib, int32_t n_expert, int32_t top_k, bool ids_only, bool copy_ids);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_cache        (ggml_metal_library_t lib, int32_t n_expert, int32_t top_k, bool ids_only, bool copy_ids, bool sig);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin               (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t n_fuse);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_one           (ggml_metal_library_t lib, enum ggml_op op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index b2fc841..fcfde33 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -133,6 +133,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
+     X(FA_VEC_Q8_0,     fa_vec_q8_0)    \
+     X(MUL_MV,          mul_mv)         \
+     X(MUL_MV_MMA,      mul_mv_mma)     \
++    X(MUL_MV_IQ,       mul_mv_iq)      \
+     X(MUL_MM,          mul_mm)         \
+     X(MUL_MM_TENSOR,   mul_mm_tensor)  \
+     X(QUANTIZE,        quantize)       \
 diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
-index 40b4b17..2797397 100644
+index 40b4b17..7e65a91 100644
 --- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
 @@ -8,6 +8,7 @@
@@ -676,7 +931,7 @@ index 40b4b17..2797397 100644
  #include <cstring>
  #include <set>
  #include <string>
-@@ -628,7 +629,178 @@ static bool ggml_metal_fusion_check_topk_moe(
+@@ -628,7 +629,333 @@ static bool ggml_metal_fusion_check_topk_moe(
      return true;
  }
  
@@ -844,6 +1099,161 @@ index 40b4b17..2797397 100644
 +    return mode != GGML_METAL_FUSION_FULL || (nodes[0]->src[0]->data && nodes[0]->src[1]->data && ids->data);
 +}
 +
++// ---- local addition: the same for a router that ranks sigmoid(logits + cache bias) + selection bias, GGML_METAL_TOPK_CACHE_SIG=1
++
++static bool ggml_metal_fusion_topk_cache_sig_enabled() {
++    static const bool enabled = getenv("GGML_METAL_TOPK_CACHE_SIG") && atoi(getenv("GGML_METAL_TOPK_CACHE_SIG"));
++    return enabled;
++}
++
++// the weights are the normalized and scaled sigmoids of the logits. the first VIEW is the cache bias of the layer
++static const std::vector<ggml_op> ops_topk_cache_sig = {
++    GGML_OP_UNARY, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_ADD, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS,
++    GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE, GGML_OP_SCALE
++};
++static const std::vector<ggml_op> ops_topk_cache_sig_cont = {
++    GGML_OP_UNARY, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_ADD, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS,
++    GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE, GGML_OP_SCALE, GGML_OP_CONT
++};
++static const std::vector<ggml_op> ops_topk_ids_sig = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_ADD, GGML_OP_ARGSORT };
++
++// add: logits + cache bias, sig: its sigmoid, sel: sig + selection bias, ids: the first top_k columns of the argsort
++static bool ggml_metal_fusion_topk_biased_sig(
++        const ggml_tensor * add, const ggml_tensor * sig, const ggml_tensor * sel, const ggml_tensor * argsort, const ggml_tensor * ids) {
++    const ggml_tensor * logits = add->src[0];
++
++    const int64_t n_expert = logits->ne[0];
++    const int64_t n_tokens = logits->ne[1];
++
++    const auto is_bias = [&](const ggml_tensor * b) {
++        return b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) && b->ne[0] == n_expert && ggml_nelements(b) == n_expert;
++    };
++
++    return
++        logits->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32 && sig->type == GGML_TYPE_F32 && sel->type == GGML_TYPE_F32 &&
++        ggml_is_contiguous(logits) && n_expert > 0 && n_expert <= GGML_METAL_TOPK_MOE_MAX_EXPERTS && logits->ne[2] == 1 && logits->ne[3] == 1 &&
++        is_bias(add->src[1]) && is_bias(sel->src[1]) &&
++        ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID && sig->src[0] == add && sel->src[0] == sig &&
++        argsort->src[0] == sel && argsort->type == GGML_TYPE_I32 &&
++        (ggml_sort_order) ggml_get_op_params_i32(argsort, 0) == GGML_SORT_ORDER_DESC &&
++        ids->op == GGML_OP_VIEW && ids->src[0] == argsort && ids->view_offs == 0 &&
++        ids->ne[0] > 0 && ids->ne[0] <= n_expert && ids->ne[1] == n_tokens && ids->ne[2] == 1 && ids->ne[3] == 1 &&
++        ids->nb[0] == sizeof(int32_t) && ids->nb[1] == sizeof(int32_t)*n_expert;
++}
++
++static bool ggml_metal_fusion_check_topk_cache_sig(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(nodes);
++
++    if (!ggml_metal_fusion_topk_cache_sig_enabled()) {
++        return false;
++    }
++
++    const int n_raw = (int) fusion->ops_all.size();
++    const int raw_0 = node_idxs[idx];
++
++    const bool with_cont = fusion->ops_all.back() == GGML_OP_CONT;
++
++    // the kernel replaces a contiguous run of nodes, views included
++    if (node_idxs[idx + (int) fusion->ops.size() - 1] != raw_0 + n_raw - 1 || raw_0 + n_raw > gf->n_nodes) {
++        return false;
++    }
++    for (int i = 0; i < n_raw; ++i) {
++        if (gf->nodes[raw_0 + i]->op != fusion->ops_all[i]) {
++            return false;
++        }
++    }
++
++    const ggml_tensor * const * raw = gf->nodes + raw_0;
++
++    const ggml_tensor * probs = raw[0];
++    const ggml_tensor * add   = raw[3];
++    const ggml_tensor * ids   = raw[7];
++    const ggml_tensor * scale = raw[14];
++    const ggml_tensor * cont  = with_cont ? raw[15] : nullptr;
++
++    if (ggml_get_unary_op(probs) != GGML_UNARY_OP_SIGMOID || probs->type != GGML_TYPE_F32 ||
++        add->src[0] != probs->src[0] || add->src[1] != raw[2] ||
++        !ggml_metal_fusion_topk_biased_sig(add, raw[4], raw[5], raw[6], ids)) {
++        return false;
++    }
++
++    // RESHAPE, GET_ROWS, RESHAPE, SUM_ROWS, CLAMP, DIV, RESHAPE, SCALE
++    if (raw[1]->src[0] != probs || raw[8]->src[0] != raw[1] || raw[8]->src[1] != ids || raw[9]->src[0] != raw[8] ||
++        raw[10]->src[0] != raw[9] || raw[11]->src[0] != raw[10] || raw[12]->src[0] != raw[9] || raw[12]->src[1] != raw[11] ||
++        raw[13]->src[0] != raw[12] || scale->src[0] != raw[13] || ggml_get_op_params_f32(scale, 1) != 0.0f ||
++        (cont && cont->src[0] != ids)) {
++        return false;
++    }
++
++    const int64_t top_k    = ids->ne[0];
++    const int64_t n_tokens = ids->ne[1];
++
++    if (raw[9]->ne[0] != top_k || raw[9]->ne[1] != n_tokens ||
++        scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(scale) || ggml_nelements(scale) != top_k*n_tokens) {
++        return false;
++    }
++    if (cont && (cont->type != GGML_TYPE_I32 || !ggml_is_contiguous(cont) || cont->ne[0] != top_k || cont->ne[1] != n_tokens)) {
++        return false;
++    }
++
++    // everything else is internal to the kernel. the view of the bias is left out: it reads a tensor from outside
++    int     raw_idxs[GGML_METAL_FUSION_MAX];
++    ggml_op raw_ops [GGML_METAL_FUSION_MAX];
++    int     n = 0;
++    for (int i = 0; i < n_raw; ++i) {
++        if (i != 2) {
++            raw_idxs[n]  = raw_0 + i;
++            raw_ops[n++] = fusion->ops_all[i];
++        }
++    }
++
++    const int outputs[3] = { raw_0 + 7, raw_0 + 14, raw_0 + 15 };
++    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, n, raw_ops, outputs, with_cont ? 3 : 2)) {
++        return false;
++    }
++
++    return mode != GGML_METAL_FUSION_FULL || (add->src[0]->data && ids->data && scale->data && (!cont || cont->data));
++}
++
++static bool ggml_metal_fusion_check_topk_ids_sig(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++
++    if (!ggml_metal_fusion_topk_cache_sig_enabled()) {
++        return false;
++    }
++
++    // the kernel writes the first top_k ids of each row, so the view must be the only reader of the argsort
++    const int raw_0 = node_idxs[idx];
++    if (node_idxs[idx + 3] != raw_0 + 3 || raw_0 + 4 >= gf->n_nodes) {
++        return false;
++    }
++    for (int i = 0; i < 4; ++i) {
++        if (ggml_node_get_use_count(gf, raw_0 + i) != 1 || (nodes[i]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++            return false;
++        }
++    }
++
++    const ggml_tensor * ids = gf->nodes[raw_0 + 4];
++
++    if (!ggml_metal_fusion_topk_biased_sig(nodes[0], nodes[1], nodes[2], nodes[3], ids)) {
++        return false;
++    }
++
++    return mode != GGML_METAL_FUSION_FULL || (nodes[0]->src[0]->data && ids->data);
++}
++
 +// local addition: 10 in place of 8, the longer pattern is used if GGML_METAL_MOE_REDUCE_10=1
 +#define GGML_METAL_MOE_REDUCE_MAX_EXPERTS 10
 +
@@ -856,7 +1266,7 @@ index 40b4b17..2797397 100644
  
  struct ggml_metal_moe_reduce_match {
      const ggml_tensor * experts;
-@@ -674,7 +846,7 @@ static bool ggml_metal_fusion_match_moe_reduce(
+@@ -674,7 +1001,7 @@ static bool ggml_metal_fusion_match_moe_reduce(
          }
      }
  
@@ -865,7 +1275,7 @@ index 40b4b17..2797397 100644
      for (int i = 0; i < raw_count; ++i) {
          raw_idxs[i] = node_idx + i;
          if (gf->nodes[node_idx + i]->op != ops_all[i]) {
-@@ -744,7 +916,9 @@ static bool ggml_metal_fusion_check_moe_reduce(
+@@ -744,7 +1071,9 @@ static bool ggml_metal_fusion_check_moe_reduce(
          const int                     * node_idxs,
                int                       idx,
                ggml_metal_fusion_mode    mode) {
@@ -876,7 +1286,151 @@ index 40b4b17..2797397 100644
  
      ggml_metal_moe_reduce_match match;
      if (!ggml_metal_fusion_match_moe_reduce(gf, node_idxs[idx], fusion->ops_all, &match)) {
-@@ -892,6 +1066,12 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
+@@ -843,6 +1172,143 @@ static bool ggml_metal_fusion_check_mul_mat_add(
+         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
+ }
+ 
++// ---- local addition: the soft-clamped squared relu in the store of the kernels of mul_mv_iq.metal
++
++// GGML_METAL_IQ_ACT=1, only for a few rows: with more, the dependency below would keep the input of the matmul allocated for longer
++static bool ggml_metal_fusion_iq_act_is_off(const ggml_tensor * mm) {
++    static const bool enabled = getenv("GGML_METAL_IQ_ACT") && atoi(getenv("GGML_METAL_IQ_ACT"));
++    if (!enabled || (mm->op != GGML_OP_MUL_MAT && mm->op != GGML_OP_MUL_MAT_ID)) {
++        return true;
++    }
++    return mm->src[mm->op == GGML_OP_MUL_MAT_ID ? 2 : 1]->ne[1] >= 32;
++}
++
++static bool ggml_metal_fusion_check_iq_act(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++    GGML_UNUSED(gf);
++    GGML_UNUSED(node_idxs);
++    GGML_UNUSED(idx);
++
++    const ggml_tensor * mm  = nodes[0];
++    const ggml_tensor * out = nodes[5];
++
++    if (ggml_metal_fusion_iq_act_is_off(mm)) {
++        return false;
++    }
++
++    // scales without a bias
++    if (ggml_get_op_params_f32(nodes[1], 1) != 0.0f || ggml_get_op_params_f32(nodes[3], 1) != 0.0f ||
++        ggml_get_unary_op(nodes[2]) != GGML_UNARY_OP_TANH || ggml_get_unary_op(nodes[4]) != GGML_UNARY_OP_RELU) {
++        return false;
++    }
++    for (int i = 1; i <= 5; ++i) {
++        if (nodes[i]->src[0] != nodes[i - 1] || nodes[i]->type != GGML_TYPE_F32) {
++            return false;
++        }
++    }
++
++    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
++        return true;
++    }
++
++    return ggml_metal_op_mul_mat_use_iq(mm) && ggml_is_contiguous(out) &&
++        !ggml_metal_fusion_overlap(out, mm->src[0]) && !ggml_metal_fusion_overlap(out, mm->src[1]) &&
++        (mm->src[2] == nullptr || !ggml_metal_fusion_overlap(out, mm->src[2]));
++}
++
++// ---- local addition: hyper-connections of 3 streams, stored as [3, n_embd*n_tokens]. GGML_METAL_HC_FUSE=1, only for a few tokens
++
++static bool ggml_metal_fusion_hc_is_off(const ggml_tensor * mm) {
++    static const bool enabled = getenv("GGML_METAL_HC_FUSE") && atoi(getenv("GGML_METAL_HC_FUSE"));
++    return !enabled || ggml_nelements(mm->src[1]) > 32*3*8192;
++}
++
++static bool ggml_metal_fusion_check_hc_read(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    const ggml_tensor * mm   = nodes[0];
++    const ggml_tensor * norm = nodes[1];
++    const ggml_tensor * mul  = nodes[2];
++
++    const ggml_tensor * w = mm->src[0];
++    const ggml_tensor * s = mm->src[1];
++
++    if (ggml_metal_fusion_hc_is_off(mm) || w->type != GGML_TYPE_F32 || s->type != GGML_TYPE_F32 || ggml_get_src_scale(mm, 0) != nullptr ||
++        w->ne[0] != 3 || ggml_nelements(w) != 3 || !ggml_is_contiguous(w) || !ggml_is_contiguous(s) || s->ne[2] != 1 || s->ne[3] != 1) {
++        return false;
++    }
++
++    // MUL_MAT, RESHAPE, RMS_NORM, MUL
++    const int raw_0 = node_idxs[idx];
++    if (node_idxs[idx + 2] != raw_0 + 3 || gf->nodes[raw_0 + 1]->op != GGML_OP_RESHAPE || gf->nodes[raw_0 + 1]->src[0] != mm ||
++        norm->src[0] != gf->nodes[raw_0 + 1] || mul->src[0] != norm) {
++        return false;
++    }
++
++    const ggml_tensor * f = mul->src[1];
++    const int64_t      ne = norm->ne[0];
++
++    if (f->type != GGML_TYPE_F32 || ggml_nelements(f) != ne || !ggml_is_contiguous(f) || norm->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
++        norm->ne[2] != 1 || norm->ne[3] != 1 || ne % 128 != 0 || ne > 4*1024) {
++        return false;
++    }
++
++    int raw_idxs[4];
++    for (int i = 0; i < 4; ++i) {
++        raw_idxs[i] = raw_0 + i;
++    }
++    const int outputs[1] = { raw_0 + 3 };
++    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, 4, fusion->ops_all.data(), outputs, 1)) {
++        return false;
++    }
++
++    return mode != GGML_METAL_FUSION_FULL ||
++        (((uintptr_t) mul->data) % 16 == 0 && ((uintptr_t) f->data) % 16 == 0 &&
++         !ggml_metal_fusion_overlap(mul, w) && !ggml_metal_fusion_overlap(mul, s) && !ggml_metal_fusion_overlap(mul, f));
++}
++
++static bool ggml_metal_fusion_check_hc_write(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++    GGML_UNUSED(gf);
++    GGML_UNUSED(node_idxs);
++    GGML_UNUSED(idx);
++
++    const ggml_tensor * mm  = nodes[0];
++    const ggml_tensor * add = nodes[1];
++
++    const ggml_tensor * w = mm->src[0];
++    const ggml_tensor * u = mm->src[1];
++
++    if (ggml_metal_fusion_hc_is_off(mm) || w->type != GGML_TYPE_F32 || u->type != GGML_TYPE_F32 || ggml_get_src_scale(mm, 0) != nullptr ||
++        w->ne[0] != 1 || w->ne[1] != 3 || ggml_nelements(w) != 3 || !ggml_is_contiguous(w) || !ggml_is_contiguous(u) || u->ne[2] != 1 || u->ne[3] != 1) {
++        return false;
++    }
++
++    const ggml_tensor * res = ggml_metal_mul_mat_add_residual(mm, add);
++    if (res == nullptr) {
++        return false;
++    }
++
++    return mode != GGML_METAL_FUSION_FULL ||
++        (!ggml_metal_fusion_overlap(add, w) && !ggml_metal_fusion_overlap(add, u) && (add->data == res->data || !ggml_metal_fusion_overlap(add, res)));
++}
++
+ // ---- patterns ------------------------------------------------------------
+ 
+ static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
+@@ -892,8 +1358,20 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
      GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD
  };
  
@@ -888,8 +1442,16 @@ index 40b4b17..2797397 100644
 +
  static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
  
++static const std::vector<ggml_op> ops_hc_read  = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_MUL };
++static const std::vector<ggml_op> ops_hc_write = { GGML_OP_MUL_MAT, GGML_OP_ADD };
++
++static const std::vector<ggml_op> ops_iq_act    = { GGML_OP_MUL_MAT,    GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR };
++static const std::vector<ggml_op> ops_iq_act_id = { GGML_OP_MUL_MAT_ID, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR };
++
  static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
-@@ -939,12 +1119,31 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
+     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
+@@ -939,12 +1417,50 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
      { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_6, {}, true, ggml_metal_fusion_check_moe_reduce },
      { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_7, {}, true, ggml_metal_fusion_check_moe_reduce },
      { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_8, {}, true, ggml_metal_fusion_check_moe_reduce },
@@ -897,12 +1459,23 @@ index 40b4b17..2797397 100644
  
      { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
  
++    // before MUL_MAT_ADD, the first of two patterns of the same length wins
++    { GGML_METAL_FUSION_HC_READ,  ops_hc_read,  {}, true,  ggml_metal_fusion_check_hc_read },
++    { GGML_METAL_FUSION_HC_WRITE, ops_hc_write, {}, false, ggml_metal_fusion_check_hc_write },
++
      { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 +
 +    // the outputs are the ids of the ARGSORT, the weights of the DIV and the copy of the ids
 +    { GGML_METAL_FUSION_TOPK_CACHE, ops_topk_cache,      {2},    true, ggml_metal_fusion_check_topk_cache },
 +    { GGML_METAL_FUSION_TOPK_CACHE, ops_topk_cache_cont, {2, 6}, true, ggml_metal_fusion_check_topk_cache },
 +    { GGML_METAL_FUSION_TOPK_IDS,   ops_topk_ids,        {},     true, ggml_metal_fusion_check_topk_ids },
++
++    { GGML_METAL_FUSION_TOPK_CACHE_SIG, ops_topk_cache_sig,      {4},    true, ggml_metal_fusion_check_topk_cache_sig },
++    { GGML_METAL_FUSION_TOPK_CACHE_SIG, ops_topk_cache_sig_cont, {4, 9}, true, ggml_metal_fusion_check_topk_cache_sig },
++    { GGML_METAL_FUSION_TOPK_IDS_SIG,   ops_topk_ids_sig,        {},     true, ggml_metal_fusion_check_topk_ids_sig },
++
++    { GGML_METAL_FUSION_IQ_ACT, ops_iq_act,    {}, false, ggml_metal_fusion_check_iq_act },
++    { GGML_METAL_FUSION_IQ_ACT, ops_iq_act_id, {}, false, ggml_metal_fusion_check_iq_act },
  };
  
 +// local addition: a pattern that is switched off must not change the allocation of the graph either
@@ -911,8 +1484,16 @@ index 40b4b17..2797397 100644
 +        case GGML_METAL_FUSION_TOPK_CACHE:
 +        case GGML_METAL_FUSION_TOPK_IDS:
 +            return !ggml_metal_fusion_topk_cache_enabled();
++        case GGML_METAL_FUSION_TOPK_CACHE_SIG:
++        case GGML_METAL_FUSION_TOPK_IDS_SIG:
++            return !ggml_metal_fusion_topk_cache_sig_enabled();
 +        case GGML_METAL_FUSION_MOE_REDUCE:
 +            return ggml_metal_fusion_moe_reduce_is_off((int) fusion.ops.size(), first);
++        case GGML_METAL_FUSION_HC_READ:
++        case GGML_METAL_FUSION_HC_WRITE:
++            return first->op != GGML_OP_MUL_MAT || ggml_metal_fusion_hc_is_off(first) || first->src[0]->ne[0] > 3;
++        case GGML_METAL_FUSION_IQ_ACT:
++            return ggml_metal_fusion_iq_act_is_off(first);
 +        default:
 +            return false;
 +    }
@@ -921,7 +1502,7 @@ index 40b4b17..2797397 100644
  // ---- alloc deps -----------------------------------------------------------
  
  static bool ggml_metal_fusion_match_raw_pattern(
-@@ -993,7 +1192,7 @@ void ggml_metal_fusion_add_alloc_deps(
+@@ -993,7 +1509,7 @@ void ggml_metal_fusion_add_alloc_deps(
          int best_raw = 0;
  
          for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
@@ -930,7 +1511,7 @@ index 40b4b17..2797397 100644
                  continue;
              }
              if (ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all)) {
-@@ -1346,6 +1545,8 @@ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
+@@ -1346,6 +1862,8 @@ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
      int total = 0;
      int i_f = 0;
  
@@ -939,7 +1520,7 @@ index 40b4b17..2797397 100644
      while (i_f < n_idxs && total < GGML_METAL_FUSION_MAX) {
          int len = 1;
          const ggml_metal_fusion * fusion = ggml_metal_fusion_next(gf, idxs, n_idxs, i_f, GGML_METAL_FUSION_STRUCTURAL, &len);
-@@ -1353,6 +1554,11 @@ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
+@@ -1353,6 +1871,11 @@ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
              break;
          }
  
@@ -951,7 +1532,7 @@ index 40b4b17..2797397 100644
          total += len;
          i_f += len;
      }
-@@ -1362,5 +1568,27 @@ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
+@@ -1362,5 +1885,27 @@ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
      }
  
      // map the matched non-empty nodes back to the raw index span (views are included)
@@ -981,19 +1562,26 @@ index 40b4b17..2797397 100644
 +    return idxs[len - 1] - idx + 1;
  }
 diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
-index 5d994c2..5cb648e 100644
+index 5d994c2..682ad6c 100644
 --- a/ggml/src/ggml-metal/ggml-metal-fusion.h
 +++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
-@@ -41,6 +41,8 @@ typedef enum ggml_metal_fusion_id {
+@@ -41,8 +41,15 @@ typedef enum ggml_metal_fusion_id {
      GGML_METAL_FUSION_GDN_CACHE,    // GATED_DELTA_NET + CPY (write snapshots into the recurrent cache)
      GGML_METAL_FUSION_TOPK_MOE,     // SOFT_MAX + ARGSORT + GET_ROWS + norm/scale (MoE routing)
      GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
 +    GGML_METAL_FUSION_TOPK_CACHE,   // local addition: SOFT_MAX + ADD + ARGSORT + GET_ROWS + norm (+ CONT), the router with the MoE cache bias
 +    GGML_METAL_FUSION_TOPK_IDS,     // local addition: ADD + ARGSORT, the lookahead router with the MoE cache bias
++    GGML_METAL_FUSION_TOPK_CACHE_SIG, // local addition: the same for a sigmoid router with a selection bias
++    GGML_METAL_FUSION_TOPK_IDS_SIG,   // local addition: ADD + SIGMOID + ADD + ARGSORT, its lookahead router
      GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
      GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
++    GGML_METAL_FUSION_HC_READ,      // local addition: MUL_MAT + RMS_NORM + MUL (sum of 3 streams)
++    GGML_METAL_FUSION_HC_WRITE,     // local addition: MUL_MAT + ADD (update of 3 streams)
++    GGML_METAL_FUSION_IQ_ACT,       // local addition: MUL_MAT(_ID) + SCALE + TANH + SCALE + RELU + SQR, in the store of mul_mv_iq.metal
  } ggml_metal_fusion_id;
-@@ -97,6 +99,9 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+@@ -97,6 +104,9 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
  // could be fused on a device with props, chaining patterns back-to-back. returns at least 1.
  int ggml_metal_fusion_max(const struct ggml_cgraph * gf, int idx);
  
@@ -1003,8 +1591,67 @@ index 5d994c2..5cb648e 100644
  #ifdef __cplusplus
  }
  #endif
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 3a2ec41..5899215 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -118,6 +118,10 @@
+ #define N_R0_TQ1_0 4
+ #define N_SG_TQ1_0 2
+ 
++// local addition: rows of src0 per lane and simdgroups per threadgroup of the kernels in mul_mv_iq.metal
++#define N_R0_IQ_FAST 4
++#define N_SG_IQ_FAST 4
++
+ // function constants offsets
+ #define FC_FLASH_ATTN_EXT_PAD          100
+ #define FC_FLASH_ATTN_EXT_BLK          200
+@@ -145,6 +149,7 @@
+ #define FC_MUL_MV_MMA                  2300
+ #define FC_TOP_K_MASK                  2400
+ #define FC_GROUP_NORM                  2500
++#define FC_MUL_MV_IQ                   2600
+ 
+ // op-specific constants
+ #define OP_FLASH_ATTN_EXT_NQPSG 8
+@@ -665,6 +670,27 @@ typedef struct {
+     int32_t  nr0;
+ } ggml_metal_kargs_mul_mv_id;
+ 
++// local addition: the hyper-connections of nemochonk, see kernel_hc_read_f32 and kernel_hc_write_f32
++typedef struct {
++    int32_t ne0; // elements of a stream per token
++    float   eps;
++} ggml_metal_kargs_hc;
++
++// local addition, see mul_mv_iq.metal
++typedef struct {
++    int32_t  ne00;
++    int32_t  ne0;
++    uint64_t nb01;
++    uint64_t nb02;
++    int32_t  nei0; // experts per token
++    int32_t  ne11;
++    uint64_t nbi1;
++    uint64_t nb11;
++    uint64_t nb12;
++    float    act0; // the scales before and after the TANH of the fused activation
++    float    act1;
++} ggml_metal_kargs_mul_mv_iq;
++
+ // NORM
+ // RMS_NORM
+ typedef struct {
+@@ -1075,6 +1101,7 @@ typedef struct {
+     uint64_t nb81;   // pend_gb
+     uint64_t nb82;
+     uint64_t nb83;
++    int32_t  nv;     // local addition: rows of the state that are updated, the others are padding
+ } ggml_metal_kargs_gated_delta_net;
+ 
+ typedef struct {
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-index 6cd2419..fcc8a09 100644
+index 6cd2419..084a6f0 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
 @@ -96,6 +96,11 @@ struct ggml_metal_op {
@@ -1019,7 +1666,17 @@ index 6cd2419..fcc8a09 100644
      // record that a fusion fired, indexed by the matching table entry
      void count_fusions(const ggml_metal_fusion * fusion) const {
          ggml_metal_fusion_info_count_fusion(finfo, fusion);
-@@ -1718,6 +1723,9 @@ int ggml_metal_op_soft_max(ggml_metal_op_t ctx, int idx) {
+@@ -834,6 +839,9 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
+         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_MOE) {
+             return ggml_metal_op_topk_moe(ctx, idx);
+         }
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_CACHE_SIG) {
++            return ggml_metal_op_topk_cache(ctx, idx);
++        }
+     }
+ 
+     ggml_metal_library_t lib = ctx->lib;
+@@ -1718,6 +1726,9 @@ int ggml_metal_op_soft_max(ggml_metal_op_t ctx, int idx) {
          if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_MOE) {
              return ggml_metal_op_topk_moe(ctx, idx);
          }
@@ -1029,11 +1686,228 @@ index 6cd2419..fcc8a09 100644
      }
  
      ggml_metal_library_t lib = ctx->lib;
-@@ -2854,7 +2862,15 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+@@ -1865,7 +1876,21 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
+     // Use batched kernel for prefill (ne1 > 1) to reduce threadgroup dispatch overhead
+     const bool use_batched = (ne1 > 1);
+ 
+-    if (use_batched) {
++    // local addition: GGML_METAL_SSM_CONV_ROWS=1 fills the SIMD lanes with rows for a few tokens
++    static const bool env_rows = getenv("GGML_METAL_SSM_CONV_ROWS") && atoi(getenv("GGML_METAL_SSM_CONV_ROWS"));
++    const bool use_rows = env_rows && ne1 <= 32 && ne10 % 4 == 0;
++
++    if (use_rows) {
++        auto pipeline = ggml_metal_library_get_pipeline_ssm_conv(lib, op, (int32_t) ne10, use_silu, true);
++
++        ggml_metal_encoder_set_pipeline(enc, pipeline);
++        ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[0]), 1);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 2);
++        ggml_metal_encoder_set_buffer(enc, bid_dst, 3);
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + 127)/128, ne1, ne02, 128, 1, 1);
++    } else if (use_batched) {
+         // Determine the smallest power of 2 that's >= ne1, but <= 256
+         int BATCH_SIZE;
+         if      (ne1 > 128) BATCH_SIZE = 256;
+@@ -1889,7 +1914,7 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
+         const int n_token_batches = (ne1 + BATCH_SIZE - 1) / BATCH_SIZE;
+         ggml_metal_encoder_dispatch_threadgroups(enc, ne01, n_token_batches, ne02, BATCH_SIZE, 1, 1);
+     } else {
+-        auto pipeline = ggml_metal_library_get_pipeline_ssm_conv(lib, op, (int32_t) ne10, use_silu);
++        auto pipeline = ggml_metal_library_get_pipeline_ssm_conv(lib, op, (int32_t) ne10, use_silu, false);
+ 
+         ggml_metal_encoder_set_pipeline(enc, pipeline);
+         ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+@@ -2132,6 +2157,26 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
+     const ggml_tensor * pgb = op->src[8];
+     const ggml_tensor * rep = op->src[9];
+ 
++    const int nsg = pipeline.nsg;
++
++    // local addition: GGML_METAL_GDN_SKIP_PAD=1. if v is zero from row nv on (a PAD), so are these rows of the state, which
++    // starts as zero: every update multiplies them with the decay and adds k*(v - row*k)*beta. when the state is written to
++    // the cache, all cells hold zeros in these rows already, so the kernel leaves them out
++    static const bool skip_pad = getenv("GGML_METAL_GDN_SKIP_PAD") && atoi(getenv("GGML_METAL_GDN_SKIP_PAD"));
++    int32_t nv = ne20;
++    if (skip_pad && n_fuse == 2) {
++        const ggml_tensor * v = op->src[2];
++        while (v->op == GGML_OP_RESHAPE && v->src[0]->ne[0] == ne20) {
++            v = v->src[0];
++        }
++        if (v->op == GGML_OP_PAD && v->ne[0] == ne20 && ggml_get_op_params_i32(v, 0) == 0 && ggml_get_op_params_i32(v, 8) == 0) {
++            const int32_t n = v->src[0]->ne[0];
++            if (n % nsg == 0 && 2*n >= ne20) {
++                nv = n;
++            }
++        }
++    }
++
+     int ida = 0;
+ 
+     ggml_metal_kargs_gated_delta_net args = {
+@@ -2182,6 +2227,7 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
+         /*.nb81   =*/ pgb ? pgb->nb[1] : 0,
+         /*.nb82   =*/ pgb ? pgb->nb[2] : 0,
+         /*.nb83   =*/ pgb ? pgb->nb[3] : 0,
++        /*.nv     =*/ nv,
+     };
+ 
+     ggml_metal_encoder_set_pipeline(enc, pipeline);
+@@ -2199,9 +2245,7 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pgb ? pgb : op->src[0]), ida++); // pend_gb
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rep ? rep : op->src[0]), ida++); // n_rep
+ 
+-    const int nsg = pipeline.nsg;
+-
+-    ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
++    ggml_metal_encoder_dispatch_threadgroups(enc, nv/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
+ 
+     return n_fuse;
+ }
+@@ -2842,6 +2886,130 @@ static void ggml_metal_op_mul_mat_scale(ggml_metal_op_t ctx, const ggml_tensor *
+     ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2]*op->ne[3], 1, nth, 1, 1);
+ }
+ 
++// local addition: the hyper-connections of 3 streams, see ggml_metal_fusion_check_hc_read. returns 0 if there is nothing to fuse
++static int ggml_metal_op_hc(ggml_metal_op_t ctx, int idx) {
++    ggml_tensor * op = ctx->node(idx);
++
++    if (op->src[0]->ne[0] > 3 || !ctx->use_fusion()) {
++        return 0;
++    }
++
++    int n_fuse = 1;
++    const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
++    if (!fusion) {
++        return 0;
++    }
++
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * dst = ctx->node(idx + n_fuse - 1);
++
++    if (ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_READ) {
++        const ggml_tensor * norm = ctx->node(idx + 1);
++
++        ggml_metal_kargs_hc args = {
++            /*.ne0 =*/ (int32_t) norm->ne[0],
++            /*.eps =*/ ggml_get_op_params_f32(norm, 0),
++        };
++
++        auto pipeline = ggml_metal_library_get_pipeline_hc(lib, "kernel_hc_read_f32");
++        if (ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < args.ne0/4) {
++            return 0;
++        }
++
++        ggml_metal_encoder_set_pipeline(enc, pipeline);
++        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]),  1);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]),  2);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst->src[1]), 3);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),         4);
++
++        ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float), 0);
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, norm->ne[1], 1, 1, args.ne0/4, 1, 1);
++    } else if (ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_WRITE) {
++        const ggml_tensor * res = dst->src[0] == op ? dst->src[1] : dst->src[0];
++
++        auto pipeline = ggml_metal_library_get_pipeline_hc(lib, "kernel_hc_write_f32");
++
++        ggml_metal_encoder_set_pipeline(enc, pipeline);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 0);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res),        2);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),        3);
++
++        const int64_t n   = ggml_nelements(op->src[1]);
++        const int     nth = n % 256 == 0 ? 256 : 1;
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, n/nth, 1, 1, nth, 1, 1);
++    } else {
++        return 0;
++    }
++
++    ctx->count_fusions(fusion);
++
++    return n_fuse;
++}
++
++// local addition: the kernels of mul_mv_iq.metal
++static int ggml_metal_op_mul_mat_iq(ggml_metal_op_t ctx, int idx) {
++    ggml_tensor * op = ctx->node(idx);
++
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * src0 = op->src[0];
++    const ggml_tensor * src1 = op->src[1];
++
++    const bool is_id = op->op == GGML_OP_MUL_MAT_ID;
++
++    // the activation that follows
++    int n_fuse = 1;
++    const ggml_metal_fusion * fusion = ctx->use_fusion() ? ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse) : nullptr;
++    const bool act = fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_IQ_ACT;
++    if (act) {
++        ctx->count_fusions(fusion);
++    } else {
++        n_fuse = 1;
++    }
++
++    const ggml_tensor * dst = act ? ctx->node(idx + n_fuse - 1) : op;
++
++    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_iq(lib, op, act);
++
++    ggml_metal_kargs_mul_mv_iq args = {
++        /*.ne00 =*/ (int32_t) src0->ne[0],
++        /*.ne0  =*/ (int32_t) op->ne[0],
++        /*.nb01 =*/ src0->nb[1],
++        /*.nb02 =*/ src0->nb[2],
++        /*.nei0 =*/ is_id ? (int32_t) op->src[2]->ne[0] : 1,
++        /*.ne11 =*/ (int32_t) src1->ne[1],
++        /*.nbi1 =*/ is_id ? op->src[2]->nb[1] : 0,
++        /*.nb11 =*/ src1->nb[1],
++        /*.nb12 =*/ src1->nb[2],
++        /*.act0 =*/ act ? ggml_get_op_params_f32(ctx->node(idx + 1), 0) : 0.0f,
++        /*.act1 =*/ act ? ggml_get_op_params_f32(ctx->node(idx + 3), 0) : 0.0f,
++    };
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(src0), 1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(src1), 2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),  3);
++    if (is_id) {
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[2]), 4);
++    }
++
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
++
++    const int n_ids = is_id ? (int) ggml_nelements(op->src[2]) : 1;
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, src0->ne[1]/(pipeline.nr0*pipeline.nsg), 1, n_ids, 32, pipeline.nsg, 1);
++
++    return n_fuse;
++}
++
+ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+@@ -2854,7 +3022,23 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
          return ggml_metal_op_fwht(ctx, idx);
      }
  
 -    if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
++    if (const int n_fuse = ggml_metal_op_hc(ctx, idx)) {
++        return n_fuse;
++    }
++
++    if (ggml_metal_op_mul_mat_use_iq(op)) {
++        return ggml_metal_op_mul_mat_iq(ctx, idx);
++    }
++
 +    static const char * skip_mma = getenv("DBG_SKIP_MMA"); // prefix of the tensors that use the mat-vec kernels, or "all"
 +    bool no_mma = false; // comma separated prefixes
 +    for (const char * q = skip_mma; q && *q && !no_mma; ) {
@@ -1046,18 +1920,29 @@ index 6cd2419..fcc8a09 100644
          return ggml_metal_op_mul_mat_mma(ctx, idx);
      }
  
-@@ -4546,6 +4562,10 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
+@@ -3069,6 +3253,10 @@ size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
+ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
++    if (ggml_metal_op_mul_mat_use_iq(op) && op->src[2]->ne[1] < 32) {
++        return ggml_metal_op_mul_mat_iq(ctx, idx);
++    }
++
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+ 
+@@ -4546,6 +4734,10 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
              ctx->count_fusions(fusion);
              return ggml_metal_op_moe_reduce(ctx, idx);
          }
 +
-+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_IDS) {
++        if (fusion && (ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_IDS || ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_IDS_SIG)) {
 +            return ggml_metal_op_topk_cache(ctx, idx);
 +        }
      }
  
      ggml_tensor * op = ctx->node(idx);
-@@ -6383,6 +6403,57 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
+@@ -6383,6 +6575,67 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
      return n_fuse;
  }
  
@@ -1072,19 +1957,28 @@ index 6cd2419..fcc8a09 100644
 +    const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
 +    GGML_ASSERT(fusion);
 +
-+    const bool ids_only = ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_IDS;
++    const auto id = ggml_metal_fusion_get_id(fusion);
 +
-+    const ggml_tensor * add     = ctx->node(idx + (ids_only ? 0 : 1));
-+    const ggml_tensor * argsort = ctx->node(idx + (ids_only ? 1 : 2));
-+    const ggml_tensor * clamp   = ids_only ? nullptr : ctx->node(idx + 5);
-+    const ggml_tensor * weights = ids_only ? nullptr : ctx->node(idx + 6);
-+    const ggml_tensor * cont    = n_fuse == 8 ? ctx->node(idx + 7) : nullptr;
++    // GGML_METAL_FUSION_TOPK_CACHE_SIG: SIGMOID, ADD, SIGMOID, ADD, ARGSORT, GET_ROWS, SUM_ROWS, CLAMP, DIV, SCALE (, CONT)
++    // GGML_METAL_FUSION_TOPK_IDS_SIG:   ADD, SIGMOID, ADD, ARGSORT
++    const bool sig      = id == GGML_METAL_FUSION_TOPK_CACHE_SIG || id == GGML_METAL_FUSION_TOPK_IDS_SIG;
++    const bool ids_only = id == GGML_METAL_FUSION_TOPK_IDS       || id == GGML_METAL_FUSION_TOPK_IDS_SIG;
++
++    const int i_add = ids_only ? 0 : 1;
++    const int i_ids = i_add + (sig ? 3 : 1);
++
++    const ggml_tensor * add     = ctx->node(idx + i_add);
++    const ggml_tensor * sel     = sig ? ctx->node(idx + i_add + 2) : nullptr;
++    const ggml_tensor * argsort = ctx->node(idx + i_ids);
++    const ggml_tensor * clamp   = ids_only ? nullptr : ctx->node(idx + i_ids + 3);
++    const ggml_tensor * weights = ids_only ? nullptr : ctx->node(idx + i_ids + (sig ? 5 : 4));
++    const ggml_tensor * cont    = !ids_only && n_fuse == i_ids + (sig ? 7 : 6) ? ctx->node(idx + n_fuse - 1) : nullptr;
 +
 +    const ggml_tensor * logits = add->src[0];
 +    const ggml_tensor * bias   = add->src[1];
 +
 +    // the ids are a view of the first columns of the argsort
-+    const int32_t top_k = ids_only ? ctx->topk_ids_n(idx + 1) : (int32_t) weights->ne[0];
++    const int32_t top_k = ids_only ? ctx->topk_ids_n(idx + i_ids) : (int32_t) (ggml_nelements(weights)/logits->ne[1]);
 +
 +    ggml_metal_kargs_topk_moe args = {
 +        /*.ne01    =*/ (int32_t) logits->ne[1],
@@ -1092,10 +1986,10 @@ index 6cd2419..fcc8a09 100644
 +        /*.nb1_ids =*/ argsort->nb[1],
 +        /*.clamp   =*/ clamp ? ggml_get_op_params_f32(clamp, 0) : 0.0f,
 +        /*.bias    =*/ 0.0f,
-+        /*.scale   =*/ 1.0f,
++        /*.scale   =*/ sig && !ids_only ? ggml_get_op_params_f32(weights, 0) : 1.0f,
 +    };
 +
-+    auto pipeline = ggml_metal_library_get_pipeline_topk_cache(lib, (int32_t) logits->ne[0], top_k, ids_only, cont != nullptr);
++    auto pipeline = ggml_metal_library_get_pipeline_topk_cache(lib, (int32_t) logits->ne[0], top_k, ids_only, cont != nullptr, sig);
 +
 +    ggml_metal_encoder_set_pipeline(enc, pipeline);
 +    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -1104,6 +1998,7 @@ index 6cd2419..fcc8a09 100644
 +    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(argsort), 3);
 +    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ids_only ? argsort : weights), 4);
 +    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cont     ? cont    : argsort), 5);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sel ? sel->src[1] : bias), 6);
 +
 +    ggml_metal_encoder_dispatch_threadgroups(enc, args.ne01, 1, 1, 32, 1, 1);
 +
@@ -1151,25 +2046,27 @@ index 25d9478..7acfebc 100644
      // keep the fused kernel inputs alive until the fused output so the
      // allocator cannot reuse them while the fused kernel is still reading them
 diff --git a/ggml/src/ggml-metal/kernels/argsort.metal b/ggml/src/ggml-metal/kernels/argsort.metal
-index 6c6fcb5..3d2ed0f 100644
+index 6c6fcb5..bdf8b71 100644
 --- a/ggml/src/ggml-metal/kernels/argsort.metal
 +++ b/ggml/src/ggml-metal/kernels/argsort.metal
-@@ -5,6 +5,8 @@ constant int  FC_topk_moe_n_expert  [[function_constant(FC_TOPK_MOE + 1)]];
+@@ -5,6 +5,9 @@ constant int  FC_topk_moe_n_expert  [[function_constant(FC_TOPK_MOE + 1)]];
  constant int  FC_topk_moe_top_k     [[function_constant(FC_TOPK_MOE + 2)]];
  constant int  FC_topk_moe_gating    [[function_constant(FC_TOPK_MOE + 3)]];
  constant bool FC_topk_moe_pbias     [[function_constant(FC_TOPK_MOE + 4)]];
 +constant bool FC_topk_cache_ids     [[function_constant(FC_TOPK_MOE + 5)]];
 +constant bool FC_topk_cache_copy    [[function_constant(FC_TOPK_MOE + 6)]];
++constant bool FC_topk_cache_sig     [[function_constant(FC_TOPK_MOE + 7)]];
  
  constant int  FC_moe_reduce_n_expert_used [[function_constant(FC_MOE_REDUCE + 0)]];
  
-@@ -567,6 +569,111 @@ kernel void kernel_topk_moe_f32(
+@@ -567,6 +570,118 @@ kernel void kernel_topk_moe_f32(
      }
  }
  
 +// local addition: the router with the bias of the MoE cache. the ids are the top_k of logits + bias, in descending order,
 +// the weights are the softmax of the logits without the bias, normalized over the selected experts
 +// FC_topk_cache_ids: only the ids, for the lookahead. FC_topk_cache_copy: a second, contiguous copy of the ids
++// FC_topk_cache_sig: the weights are sigmoid(logits), the ids rank sigmoid(logits + bias) + sel_bias
 +// one SIMDgroup handles one token row
 +kernel void kernel_topk_cache_f32(
 +        constant   ggml_metal_kargs_topk_moe & args,
@@ -1178,6 +2075,7 @@ index 6c6fcb5..3d2ed0f 100644
 +        device     int32_t * ids,
 +        device       float * weights,
 +        device     int32_t * ids_cont,
++        device const float * sel_bias,
 +        uint3   tgpig[[threadgroup_position_in_grid]],
 +        ushort  tiisg[[thread_index_in_simdgroup]]) {
 +    const int row        = (int) tgpig.x;
@@ -1204,10 +2102,15 @@ index 6c6fcb5..3d2ed0f 100644
 +            const float v = logits_row[expert];
 +            wt[i]  = isnan(v) ? -FLT_MAX : v;
 +            key[i] = max(wt[i] + bias[expert], -FLT_MAX);
++            if (FC_topk_cache_sig) {
++                // as the SIGMOID of the unary kernels
++                key[i] = 1.0f/(1.0f + exp(-key[i])) + sel_bias[expert];
++                wt[i]  = 1.0f/(1.0f + exp(-wt[i]));
++            }
 +        }
 +    }
 +
-+    if (!FC_topk_cache_ids) {
++    if (!FC_topk_cache_ids && !FC_topk_cache_sig) {
 +        float max_val = -INFINITY;
 +        FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
 +            max_val = max(max_val, wt[i]);
@@ -1266,7 +2169,7 @@ index 6c6fcb5..3d2ed0f 100644
 +
 +        FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
 +            if (pos[i] >= 0) {
-+                weights[row*top_k + pos[i]] = wt[i]/wt_sum;
++                weights[row*top_k + pos[i]] = FC_topk_cache_sig ? wt[i]/wt_sum*args.scale : wt[i]/wt_sum;
 +            }
 +        }
 +    }
@@ -1275,6 +2178,22 @@ index 6c6fcb5..3d2ed0f 100644
  // fused MoE expert weighting + reduction: weighted = sum(experts[e] * weights[e]).
  // The host guarantees all tensors are contiguous F32.
  kernel void kernel_moe_reduce_f32(
+diff --git a/ggml/src/ggml-metal/kernels/gated_delta_net.metal b/ggml/src/ggml-metal/kernels/gated_delta_net.metal
+index 8e8e049..d361ba7 100644
+--- a/ggml/src/ggml-metal/kernels/gated_delta_net.metal
++++ b/ggml/src/ggml-metal/kernels/gated_delta_net.metal
+@@ -172,6 +172,11 @@ kernel void kernel_gated_delta_net_impl(
+ 
+         if (tx == 0) {
+             dst_attn[t*args.ne21*S_v] = y*scale;
++
++            // the padding rows that are left out
++            if (i20 + args.nv < (uint) S_v) {
++                dst_attn[t*args.ne21*S_v + args.nv] = 0.0f;
++            }
+         }
+ 
+         q_ptr += args.ns02;
 diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
 index 9f938fd..8ec0962 100644
 --- a/ggml/src/ggml-metal/kernels/mul_mv.metal
@@ -1474,6 +2393,915 @@ index 9f938fd..8ec0962 100644
  template [[host_name("kernel_mul_mv_id_q4_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<mul_vec_q_n_f32_impl<block_q4_0, N_R0_Q4_0>>>;
  template [[host_name("kernel_mul_mv_id_q4_1_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<mul_vec_q_n_f32_impl<block_q4_1, N_R0_Q4_1>>>;
  template [[host_name("kernel_mul_mv_id_q5_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<mul_vec_q_n_f32_impl<block_q5_0, N_R0_Q5_0>>>;
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv_iq.metal b/ggml/src/ggml-metal/kernels/mul_mv_iq.metal
+new file mode 100644
+index 0000000..c634a04
+--- /dev/null
++++ b/ggml/src/ggml-metal/kernels/mul_mv_iq.metal
+@@ -0,0 +1,805 @@
++#include "common.h"
++#include "dequantize.h"
++
++// local addition: mat-vec kernels for the IQ1, IQ2, IQ3 and IQ4_XS formats, GGML_METAL_IQ_FAST=1
++//
++// what makes them faster than kernel_mul_mv_iq*:
++//  - the codebooks hold normalized 8-bit values, which the load instruction converts to float. an int to float conversion
++//    takes 4 cycles per lane, and the other kernels do one per weight
++//  - for the formats with 3 magnitudes, a second table holds 4 weights with their signs, so no lane tests sign bits
++//  - all 32 lanes work for any row of whole blocks, and 4 simdgroups share one copy of the codebook in threadgroup memory
++//  - few live registers per lane, so that more threadgroups run at once
++//  - 2 to 4 rows of src1 use the same decoded weights
++//
++// values v/127 and v/255 are rounded to float once, the results differ from the other kernels by float rounding only
++
++// 4 weights with their signs, as snorm8: 16*(trits of the magnitudes) + (sign bits)
++constant uint iq_signed[1296] = {
++    0x08080808, 0x080808f8, 0x0808f808, 0x0808f8f8, 0x08f80808, 0x08f808f8, 0x08f8f808, 0x08f8f8f8, 0xf8080808, 0xf80808f8, 0xf808f808, 0xf808f8f8,
++    0xf8f80808, 0xf8f808f8, 0xf8f8f808, 0xf8f8f8f8, 0x08080819, 0x080808e7, 0x0808f819, 0x0808f8e7, 0x08f80819, 0x08f808e7, 0x08f8f819, 0x08f8f8e7,
++    0xf8080819, 0xf80808e7, 0xf808f819, 0xf808f8e7, 0xf8f80819, 0xf8f808e7, 0xf8f8f819, 0xf8f8f8e7, 0x0808082b, 0x080808d5, 0x0808f82b, 0x0808f8d5,
++    0x08f8082b, 0x08f808d5, 0x08f8f82b, 0x08f8f8d5, 0xf808082b, 0xf80808d5, 0xf808f82b, 0xf808f8d5, 0xf8f8082b, 0xf8f808d5, 0xf8f8f82b, 0xf8f8f8d5,
++    0x08081908, 0x080819f8, 0x0808e708, 0x0808e7f8, 0x08f81908, 0x08f819f8, 0x08f8e708, 0x08f8e7f8, 0xf8081908, 0xf80819f8, 0xf808e708, 0xf808e7f8,
++    0xf8f81908, 0xf8f819f8, 0xf8f8e708, 0xf8f8e7f8, 0x08081919, 0x080819e7, 0x0808e719, 0x0808e7e7, 0x08f81919, 0x08f819e7, 0x08f8e719, 0x08f8e7e7,
++    0xf8081919, 0xf80819e7, 0xf808e719, 0xf808e7e7, 0xf8f81919, 0xf8f819e7, 0xf8f8e719, 0xf8f8e7e7, 0x0808192b, 0x080819d5, 0x0808e72b, 0x0808e7d5,
++    0x08f8192b, 0x08f819d5, 0x08f8e72b, 0x08f8e7d5, 0xf808192b, 0xf80819d5, 0xf808e72b, 0xf808e7d5, 0xf8f8192b, 0xf8f819d5, 0xf8f8e72b, 0xf8f8e7d5,
++    0x08082b08, 0x08082bf8, 0x0808d508, 0x0808d5f8, 0x08f82b08, 0x08f82bf8, 0x08f8d508, 0x08f8d5f8, 0xf8082b08, 0xf8082bf8, 0xf808d508, 0xf808d5f8,
++    0xf8f82b08, 0xf8f82bf8, 0xf8f8d508, 0xf8f8d5f8, 0x08082b19, 0x08082be7, 0x0808d519, 0x0808d5e7, 0x08f82b19, 0x08f82be7, 0x08f8d519, 0x08f8d5e7,
++    0xf8082b19, 0xf8082be7, 0xf808d519, 0xf808d5e7, 0xf8f82b19, 0xf8f82be7, 0xf8f8d519, 0xf8f8d5e7, 0x08082b2b, 0x08082bd5, 0x0808d52b, 0x0808d5d5,
++    0x08f82b2b, 0x08f82bd5, 0x08f8d52b, 0x08f8d5d5, 0xf8082b2b, 0xf8082bd5, 0xf808d52b, 0xf808d5d5, 0xf8f82b2b, 0xf8f82bd5, 0xf8f8d52b, 0xf8f8d5d5,
++    0x08190808, 0x081908f8, 0x0819f808, 0x0819f8f8, 0x08e70808, 0x08e708f8, 0x08e7f808, 0x08e7f8f8, 0xf8190808, 0xf81908f8, 0xf819f808, 0xf819f8f8,
++    0xf8e70808, 0xf8e708f8, 0xf8e7f808, 0xf8e7f8f8, 0x08190819, 0x081908e7, 0x0819f819, 0x0819f8e7, 0x08e70819, 0x08e708e7, 0x08e7f819, 0x08e7f8e7,
++    0xf8190819, 0xf81908e7, 0xf819f819, 0xf819f8e7, 0xf8e70819, 0xf8e708e7, 0xf8e7f819, 0xf8e7f8e7, 0x0819082b, 0x081908d5, 0x0819f82b, 0x0819f8d5,
++    0x08e7082b, 0x08e708d5, 0x08e7f82b, 0x08e7f8d5, 0xf819082b, 0xf81908d5, 0xf819f82b, 0xf819f8d5, 0xf8e7082b, 0xf8e708d5, 0xf8e7f82b, 0xf8e7f8d5,
++    0x08191908, 0x081919f8, 0x0819e708, 0x0819e7f8, 0x08e71908, 0x08e719f8, 0x08e7e708, 0x08e7e7f8, 0xf8191908, 0xf81919f8, 0xf819e708, 0xf819e7f8,
++    0xf8e71908, 0xf8e719f8, 0xf8e7e708, 0xf8e7e7f8, 0x08191919, 0x081919e7, 0x0819e719, 0x0819e7e7, 0x08e71919, 0x08e719e7, 0x08e7e719, 0x08e7e7e7,
++    0xf8191919, 0xf81919e7, 0xf819e719, 0xf819e7e7, 0xf8e71919, 0xf8e719e7, 0xf8e7e719, 0xf8e7e7e7, 0x0819192b, 0x081919d5, 0x0819e72b, 0x0819e7d5,
++    0x08e7192b, 0x08e719d5, 0x08e7e72b, 0x08e7e7d5, 0xf819192b, 0xf81919d5, 0xf819e72b, 0xf819e7d5, 0xf8e7192b, 0xf8e719d5, 0xf8e7e72b, 0xf8e7e7d5,
++    0x08192b08, 0x08192bf8, 0x0819d508, 0x0819d5f8, 0x08e72b08, 0x08e72bf8, 0x08e7d508, 0x08e7d5f8, 0xf8192b08, 0xf8192bf8, 0xf819d508, 0xf819d5f8,
++    0xf8e72b08, 0xf8e72bf8, 0xf8e7d508, 0xf8e7d5f8, 0x08192b19, 0x08192be7, 0x0819d519, 0x0819d5e7, 0x08e72b19, 0x08e72be7, 0x08e7d519, 0x08e7d5e7,
++    0xf8192b19, 0xf8192be7, 0xf819d519, 0xf819d5e7, 0xf8e72b19, 0xf8e72be7, 0xf8e7d519, 0xf8e7d5e7, 0x08192b2b, 0x08192bd5, 0x0819d52b, 0x0819d5d5,
++    0x08e72b2b, 0x08e72bd5, 0x08e7d52b, 0x08e7d5d5, 0xf8192b2b, 0xf8192bd5, 0xf819d52b, 0xf819d5d5, 0xf8e72b2b, 0xf8e72bd5, 0xf8e7d52b, 0xf8e7d5d5,
++    0x082b0808, 0x082b08f8, 0x082bf808, 0x082bf8f8, 0x08d50808, 0x08d508f8, 0x08d5f808, 0x08d5f8f8, 0xf82b0808, 0xf82b08f8, 0xf82bf808, 0xf82bf8f8,
++    0xf8d50808, 0xf8d508f8, 0xf8d5f808, 0xf8d5f8f8, 0x082b0819, 0x082b08e7, 0x082bf819, 0x082bf8e7, 0x08d50819, 0x08d508e7, 0x08d5f819, 0x08d5f8e7,
++    0xf82b0819, 0xf82b08e7, 0xf82bf819, 0xf82bf8e7, 0xf8d50819, 0xf8d508e7, 0xf8d5f819, 0xf8d5f8e7, 0x082b082b, 0x082b08d5, 0x082bf82b, 0x082bf8d5,
++    0x08d5082b, 0x08d508d5, 0x08d5f82b, 0x08d5f8d5, 0xf82b082b, 0xf82b08d5, 0xf82bf82b, 0xf82bf8d5, 0xf8d5082b, 0xf8d508d5, 0xf8d5f82b, 0xf8d5f8d5,
++    0x082b1908, 0x082b19f8, 0x082be708, 0x082be7f8, 0x08d51908, 0x08d519f8, 0x08d5e708, 0x08d5e7f8, 0xf82b1908, 0xf82b19f8, 0xf82be708, 0xf82be7f8,
++    0xf8d51908, 0xf8d519f8, 0xf8d5e708, 0xf8d5e7f8, 0x082b1919, 0x082b19e7, 0x082be719, 0x082be7e7, 0x08d51919, 0x08d519e7, 0x08d5e719, 0x08d5e7e7,
++    0xf82b1919, 0xf82b19e7, 0xf82be719, 0xf82be7e7, 0xf8d51919, 0xf8d519e7, 0xf8d5e719, 0xf8d5e7e7, 0x082b192b, 0x082b19d5, 0x082be72b, 0x082be7d5,
++    0x08d5192b, 0x08d519d5, 0x08d5e72b, 0x08d5e7d5, 0xf82b192b, 0xf82b19d5, 0xf82be72b, 0xf82be7d5, 0xf8d5192b, 0xf8d519d5, 0xf8d5e72b, 0xf8d5e7d5,
++    0x082b2b08, 0x082b2bf8, 0x082bd508, 0x082bd5f8, 0x08d52b08, 0x08d52bf8, 0x08d5d508, 0x08d5d5f8, 0xf82b2b08, 0xf82b2bf8, 0xf82bd508, 0xf82bd5f8,
++    0xf8d52b08, 0xf8d52bf8, 0xf8d5d508, 0xf8d5d5f8, 0x082b2b19, 0x082b2be7, 0x082bd519, 0x082bd5e7, 0x08d52b19, 0x08d52be7, 0x08d5d519, 0x08d5d5e7,
++    0xf82b2b19, 0xf82b2be7, 0xf82bd519, 0xf82bd5e7, 0xf8d52b19, 0xf8d52be7, 0xf8d5d519, 0xf8d5d5e7, 0x082b2b2b, 0x082b2bd5, 0x082bd52b, 0x082bd5d5,
++    0x08d52b2b, 0x08d52bd5, 0x08d5d52b, 0x08d5d5d5, 0xf82b2b2b, 0xf82b2bd5, 0xf82bd52b, 0xf82bd5d5, 0xf8d52b2b, 0xf8d52bd5, 0xf8d5d52b, 0xf8d5d5d5,
++    0x19080808, 0x190808f8, 0x1908f808, 0x1908f8f8, 0x19f80808, 0x19f808f8, 0x19f8f808, 0x19f8f8f8, 0xe7080808, 0xe70808f8, 0xe708f808, 0xe708f8f8,
++    0xe7f80808, 0xe7f808f8, 0xe7f8f808, 0xe7f8f8f8, 0x19080819, 0x190808e7, 0x1908f819, 0x1908f8e7, 0x19f80819, 0x19f808e7, 0x19f8f819, 0x19f8f8e7,
++    0xe7080819, 0xe70808e7, 0xe708f819, 0xe708f8e7, 0xe7f80819, 0xe7f808e7, 0xe7f8f819, 0xe7f8f8e7, 0x1908082b, 0x190808d5, 0x1908f82b, 0x1908f8d5,
++    0x19f8082b, 0x19f808d5, 0x19f8f82b, 0x19f8f8d5, 0xe708082b, 0xe70808d5, 0xe708f82b, 0xe708f8d5, 0xe7f8082b, 0xe7f808d5, 0xe7f8f82b, 0xe7f8f8d5,
++    0x19081908, 0x190819f8, 0x1908e708, 0x1908e7f8, 0x19f81908, 0x19f819f8, 0x19f8e708, 0x19f8e7f8, 0xe7081908, 0xe70819f8, 0xe708e708, 0xe708e7f8,
++    0xe7f81908, 0xe7f819f8, 0xe7f8e708, 0xe7f8e7f8, 0x19081919, 0x190819e7, 0x1908e719, 0x1908e7e7, 0x19f81919, 0x19f819e7, 0x19f8e719, 0x19f8e7e7,
++    0xe7081919, 0xe70819e7, 0xe708e719, 0xe708e7e7, 0xe7f81919, 0xe7f819e7, 0xe7f8e719, 0xe7f8e7e7, 0x1908192b, 0x190819d5, 0x1908e72b, 0x1908e7d5,
++    0x19f8192b, 0x19f819d5, 0x19f8e72b, 0x19f8e7d5, 0xe708192b, 0xe70819d5, 0xe708e72b, 0xe708e7d5, 0xe7f8192b, 0xe7f819d5, 0xe7f8e72b, 0xe7f8e7d5,
++    0x19082b08, 0x19082bf8, 0x1908d508, 0x1908d5f8, 0x19f82b08, 0x19f82bf8, 0x19f8d508, 0x19f8d5f8, 0xe7082b08, 0xe7082bf8, 0xe708d508, 0xe708d5f8,
++    0xe7f82b08, 0xe7f82bf8, 0xe7f8d508, 0xe7f8d5f8, 0x19082b19, 0x19082be7, 0x1908d519, 0x1908d5e7, 0x19f82b19, 0x19f82be7, 0x19f8d519, 0x19f8d5e7,
++    0xe7082b19, 0xe7082be7, 0xe708d519, 0xe708d5e7, 0xe7f82b19, 0xe7f82be7, 0xe7f8d519, 0xe7f8d5e7, 0x19082b2b, 0x19082bd5, 0x1908d52b, 0x1908d5d5,
++    0x19f82b2b, 0x19f82bd5, 0x19f8d52b, 0x19f8d5d5, 0xe7082b2b, 0xe7082bd5, 0xe708d52b, 0xe708d5d5, 0xe7f82b2b, 0xe7f82bd5, 0xe7f8d52b, 0xe7f8d5d5,
++    0x19190808, 0x191908f8, 0x1919f808, 0x1919f8f8, 0x19e70808, 0x19e708f8, 0x19e7f808, 0x19e7f8f8, 0xe7190808, 0xe71908f8, 0xe719f808, 0xe719f8f8,
++    0xe7e70808, 0xe7e708f8, 0xe7e7f808, 0xe7e7f8f8, 0x19190819, 0x191908e7, 0x1919f819, 0x1919f8e7, 0x19e70819, 0x19e708e7, 0x19e7f819, 0x19e7f8e7,
++    0xe7190819, 0xe71908e7, 0xe719f819, 0xe719f8e7, 0xe7e70819, 0xe7e708e7, 0xe7e7f819, 0xe7e7f8e7, 0x1919082b, 0x191908d5, 0x1919f82b, 0x1919f8d5,
++    0x19e7082b, 0x19e708d5, 0x19e7f82b, 0x19e7f8d5, 0xe719082b, 0xe71908d5, 0xe719f82b, 0xe719f8d5, 0xe7e7082b, 0xe7e708d5, 0xe7e7f82b, 0xe7e7f8d5,
++    0x19191908, 0x191919f8, 0x1919e708, 0x1919e7f8, 0x19e71908, 0x19e719f8, 0x19e7e708, 0x19e7e7f8, 0xe7191908, 0xe71919f8, 0xe719e708, 0xe719e7f8,
++    0xe7e71908, 0xe7e719f8, 0xe7e7e708, 0xe7e7e7f8, 0x19191919, 0x191919e7, 0x1919e719, 0x1919e7e7, 0x19e71919, 0x19e719e7, 0x19e7e719, 0x19e7e7e7,
++    0xe7191919, 0xe71919e7, 0xe719e719, 0xe719e7e7, 0xe7e71919, 0xe7e719e7, 0xe7e7e719, 0xe7e7e7e7, 0x1919192b, 0x191919d5, 0x1919e72b, 0x1919e7d5,
++    0x19e7192b, 0x19e719d5, 0x19e7e72b, 0x19e7e7d5, 0xe719192b, 0xe71919d5, 0xe719e72b, 0xe719e7d5, 0xe7e7192b, 0xe7e719d5, 0xe7e7e72b, 0xe7e7e7d5,
++    0x19192b08, 0x19192bf8, 0x1919d508, 0x1919d5f8, 0x19e72b08, 0x19e72bf8, 0x19e7d508, 0x19e7d5f8, 0xe7192b08, 0xe7192bf8, 0xe719d508, 0xe719d5f8,
++    0xe7e72b08, 0xe7e72bf8, 0xe7e7d508, 0xe7e7d5f8, 0x19192b19, 0x19192be7, 0x1919d519, 0x1919d5e7, 0x19e72b19, 0x19e72be7, 0x19e7d519, 0x19e7d5e7,
++    0xe7192b19, 0xe7192be7, 0xe719d519, 0xe719d5e7, 0xe7e72b19, 0xe7e72be7, 0xe7e7d519, 0xe7e7d5e7, 0x19192b2b, 0x19192bd5, 0x1919d52b, 0x1919d5d5,
++    0x19e72b2b, 0x19e72bd5, 0x19e7d52b, 0x19e7d5d5, 0xe7192b2b, 0xe7192bd5, 0xe719d52b, 0xe719d5d5, 0xe7e72b2b, 0xe7e72bd5, 0xe7e7d52b, 0xe7e7d5d5,
++    0x192b0808, 0x192b08f8, 0x192bf808, 0x192bf8f8, 0x19d50808, 0x19d508f8, 0x19d5f808, 0x19d5f8f8, 0xe72b0808, 0xe72b08f8, 0xe72bf808, 0xe72bf8f8,
++    0xe7d50808, 0xe7d508f8, 0xe7d5f808, 0xe7d5f8f8, 0x192b0819, 0x192b08e7, 0x192bf819, 0x192bf8e7, 0x19d50819, 0x19d508e7, 0x19d5f819, 0x19d5f8e7,
++    0xe72b0819, 0xe72b08e7, 0xe72bf819, 0xe72bf8e7, 0xe7d50819, 0xe7d508e7, 0xe7d5f819, 0xe7d5f8e7, 0x192b082b, 0x192b08d5, 0x192bf82b, 0x192bf8d5,
++    0x19d5082b, 0x19d508d5, 0x19d5f82b, 0x19d5f8d5, 0xe72b082b, 0xe72b08d5, 0xe72bf82b, 0xe72bf8d5, 0xe7d5082b, 0xe7d508d5, 0xe7d5f82b, 0xe7d5f8d5,
++    0x192b1908, 0x192b19f8, 0x192be708, 0x192be7f8, 0x19d51908, 0x19d519f8, 0x19d5e708, 0x19d5e7f8, 0xe72b1908, 0xe72b19f8, 0xe72be708, 0xe72be7f8,
++    0xe7d51908, 0xe7d519f8, 0xe7d5e708, 0xe7d5e7f8, 0x192b1919, 0x192b19e7, 0x192be719, 0x192be7e7, 0x19d51919, 0x19d519e7, 0x19d5e719, 0x19d5e7e7,
++    0xe72b1919, 0xe72b19e7, 0xe72be719, 0xe72be7e7, 0xe7d51919, 0xe7d519e7, 0xe7d5e719, 0xe7d5e7e7, 0x192b192b, 0x192b19d5, 0x192be72b, 0x192be7d5,
++    0x19d5192b, 0x19d519d5, 0x19d5e72b, 0x19d5e7d5, 0xe72b192b, 0xe72b19d5, 0xe72be72b, 0xe72be7d5, 0xe7d5192b, 0xe7d519d5, 0xe7d5e72b, 0xe7d5e7d5,
++    0x192b2b08, 0x192b2bf8, 0x192bd508, 0x192bd5f8, 0x19d52b08, 0x19d52bf8, 0x19d5d508, 0x19d5d5f8, 0xe72b2b08, 0xe72b2bf8, 0xe72bd508, 0xe72bd5f8,
++    0xe7d52b08, 0xe7d52bf8, 0xe7d5d508, 0xe7d5d5f8, 0x192b2b19, 0x192b2be7, 0x192bd519, 0x192bd5e7, 0x19d52b19, 0x19d52be7, 0x19d5d519, 0x19d5d5e7,
++    0xe72b2b19, 0xe72b2be7, 0xe72bd519, 0xe72bd5e7, 0xe7d52b19, 0xe7d52be7, 0xe7d5d519, 0xe7d5d5e7, 0x192b2b2b, 0x192b2bd5, 0x192bd52b, 0x192bd5d5,
++    0x19d52b2b, 0x19d52bd5, 0x19d5d52b, 0x19d5d5d5, 0xe72b2b2b, 0xe72b2bd5, 0xe72bd52b, 0xe72bd5d5, 0xe7d52b2b, 0xe7d52bd5, 0xe7d5d52b, 0xe7d5d5d5,
++    0x2b080808, 0x2b0808f8, 0x2b08f808, 0x2b08f8f8, 0x2bf80808, 0x2bf808f8, 0x2bf8f808, 0x2bf8f8f8, 0xd5080808, 0xd50808f8, 0xd508f808, 0xd508f8f8,
++    0xd5f80808, 0xd5f808f8, 0xd5f8f808, 0xd5f8f8f8, 0x2b080819, 0x2b0808e7, 0x2b08f819, 0x2b08f8e7, 0x2bf80819, 0x2bf808e7, 0x2bf8f819, 0x2bf8f8e7,
++    0xd5080819, 0xd50808e7, 0xd508f819, 0xd508f8e7, 0xd5f80819, 0xd5f808e7, 0xd5f8f819, 0xd5f8f8e7, 0x2b08082b, 0x2b0808d5, 0x2b08f82b, 0x2b08f8d5,
++    0x2bf8082b, 0x2bf808d5, 0x2bf8f82b, 0x2bf8f8d5, 0xd508082b, 0xd50808d5, 0xd508f82b, 0xd508f8d5, 0xd5f8082b, 0xd5f808d5, 0xd5f8f82b, 0xd5f8f8d5,
++    0x2b081908, 0x2b0819f8, 0x2b08e708, 0x2b08e7f8, 0x2bf81908, 0x2bf819f8, 0x2bf8e708, 0x2bf8e7f8, 0xd5081908, 0xd50819f8, 0xd508e708, 0xd508e7f8,
++    0xd5f81908, 0xd5f819f8, 0xd5f8e708, 0xd5f8e7f8, 0x2b081919, 0x2b0819e7, 0x2b08e719, 0x2b08e7e7, 0x2bf81919, 0x2bf819e7, 0x2bf8e719, 0x2bf8e7e7,
++    0xd5081919, 0xd50819e7, 0xd508e719, 0xd508e7e7, 0xd5f81919, 0xd5f819e7, 0xd5f8e719, 0xd5f8e7e7, 0x2b08192b, 0x2b0819d5, 0x2b08e72b, 0x2b08e7d5,
++    0x2bf8192b, 0x2bf819d5, 0x2bf8e72b, 0x2bf8e7d5, 0xd508192b, 0xd50819d5, 0xd508e72b, 0xd508e7d5, 0xd5f8192b, 0xd5f819d5, 0xd5f8e72b, 0xd5f8e7d5,
++    0x2b082b08, 0x2b082bf8, 0x2b08d508, 0x2b08d5f8, 0x2bf82b08, 0x2bf82bf8, 0x2bf8d508, 0x2bf8d5f8, 0xd5082b08, 0xd5082bf8, 0xd508d508, 0xd508d5f8,
++    0xd5f82b08, 0xd5f82bf8, 0xd5f8d508, 0xd5f8d5f8, 0x2b082b19, 0x2b082be7, 0x2b08d519, 0x2b08d5e7, 0x2bf82b19, 0x2bf82be7, 0x2bf8d519, 0x2bf8d5e7,
++    0xd5082b19, 0xd5082be7, 0xd508d519, 0xd508d5e7, 0xd5f82b19, 0xd5f82be7, 0xd5f8d519, 0xd5f8d5e7, 0x2b082b2b, 0x2b082bd5, 0x2b08d52b, 0x2b08d5d5,
++    0x2bf82b2b, 0x2bf82bd5, 0x2bf8d52b, 0x2bf8d5d5, 0xd5082b2b, 0xd5082bd5, 0xd508d52b, 0xd508d5d5, 0xd5f82b2b, 0xd5f82bd5, 0xd5f8d52b, 0xd5f8d5d5,
++    0x2b190808, 0x2b1908f8, 0x2b19f808, 0x2b19f8f8, 0x2be70808, 0x2be708f8, 0x2be7f808, 0x2be7f8f8, 0xd5190808, 0xd51908f8, 0xd519f808, 0xd519f8f8,
++    0xd5e70808, 0xd5e708f8, 0xd5e7f808, 0xd5e7f8f8, 0x2b190819, 0x2b1908e7, 0x2b19f819, 0x2b19f8e7, 0x2be70819, 0x2be708e7, 0x2be7f819, 0x2be7f8e7,
++    0xd5190819, 0xd51908e7, 0xd519f819, 0xd519f8e7, 0xd5e70819, 0xd5e708e7, 0xd5e7f819, 0xd5e7f8e7, 0x2b19082b, 0x2b1908d5, 0x2b19f82b, 0x2b19f8d5,
++    0x2be7082b, 0x2be708d5, 0x2be7f82b, 0x2be7f8d5, 0xd519082b, 0xd51908d5, 0xd519f82b, 0xd519f8d5, 0xd5e7082b, 0xd5e708d5, 0xd5e7f82b, 0xd5e7f8d5,
++    0x2b191908, 0x2b1919f8, 0x2b19e708, 0x2b19e7f8, 0x2be71908, 0x2be719f8, 0x2be7e708, 0x2be7e7f8, 0xd5191908, 0xd51919f8, 0xd519e708, 0xd519e7f8,
++    0xd5e71908, 0xd5e719f8, 0xd5e7e708, 0xd5e7e7f8, 0x2b191919, 0x2b1919e7, 0x2b19e719, 0x2b19e7e7, 0x2be71919, 0x2be719e7, 0x2be7e719, 0x2be7e7e7,
++    0xd5191919, 0xd51919e7, 0xd519e719, 0xd519e7e7, 0xd5e71919, 0xd5e719e7, 0xd5e7e719, 0xd5e7e7e7, 0x2b19192b, 0x2b1919d5, 0x2b19e72b, 0x2b19e7d5,
++    0x2be7192b, 0x2be719d5, 0x2be7e72b, 0x2be7e7d5, 0xd519192b, 0xd51919d5, 0xd519e72b, 0xd519e7d5, 0xd5e7192b, 0xd5e719d5, 0xd5e7e72b, 0xd5e7e7d5,
++    0x2b192b08, 0x2b192bf8, 0x2b19d508, 0x2b19d5f8, 0x2be72b08, 0x2be72bf8, 0x2be7d508, 0x2be7d5f8, 0xd5192b08, 0xd5192bf8, 0xd519d508, 0xd519d5f8,
++    0xd5e72b08, 0xd5e72bf8, 0xd5e7d508, 0xd5e7d5f8, 0x2b192b19, 0x2b192be7, 0x2b19d519, 0x2b19d5e7, 0x2be72b19, 0x2be72be7, 0x2be7d519, 0x2be7d5e7,
++    0xd5192b19, 0xd5192be7, 0xd519d519, 0xd519d5e7, 0xd5e72b19, 0xd5e72be7, 0xd5e7d519, 0xd5e7d5e7, 0x2b192b2b, 0x2b192bd5, 0x2b19d52b, 0x2b19d5d5,
++    0x2be72b2b, 0x2be72bd5, 0x2be7d52b, 0x2be7d5d5, 0xd5192b2b, 0xd5192bd5, 0xd519d52b, 0xd519d5d5, 0xd5e72b2b, 0xd5e72bd5, 0xd5e7d52b, 0xd5e7d5d5,
++    0x2b2b0808, 0x2b2b08f8, 0x2b2bf808, 0x2b2bf8f8, 0x2bd50808, 0x2bd508f8, 0x2bd5f808, 0x2bd5f8f8, 0xd52b0808, 0xd52b08f8, 0xd52bf808, 0xd52bf8f8,
++    0xd5d50808, 0xd5d508f8, 0xd5d5f808, 0xd5d5f8f8, 0x2b2b0819, 0x2b2b08e7, 0x2b2bf819, 0x2b2bf8e7, 0x2bd50819, 0x2bd508e7, 0x2bd5f819, 0x2bd5f8e7,
++    0xd52b0819, 0xd52b08e7, 0xd52bf819, 0xd52bf8e7, 0xd5d50819, 0xd5d508e7, 0xd5d5f819, 0xd5d5f8e7, 0x2b2b082b, 0x2b2b08d5, 0x2b2bf82b, 0x2b2bf8d5,
++    0x2bd5082b, 0x2bd508d5, 0x2bd5f82b, 0x2bd5f8d5, 0xd52b082b, 0xd52b08d5, 0xd52bf82b, 0xd52bf8d5, 0xd5d5082b, 0xd5d508d5, 0xd5d5f82b, 0xd5d5f8d5,
++    0x2b2b1908, 0x2b2b19f8, 0x2b2be708, 0x2b2be7f8, 0x2bd51908, 0x2bd519f8, 0x2bd5e708, 0x2bd5e7f8, 0xd52b1908, 0xd52b19f8, 0xd52be708, 0xd52be7f8,
++    0xd5d51908, 0xd5d519f8, 0xd5d5e708, 0xd5d5e7f8, 0x2b2b1919, 0x2b2b19e7, 0x2b2be719, 0x2b2be7e7, 0x2bd51919, 0x2bd519e7, 0x2bd5e719, 0x2bd5e7e7,
++    0xd52b1919, 0xd52b19e7, 0xd52be719, 0xd52be7e7, 0xd5d51919, 0xd5d519e7, 0xd5d5e719, 0xd5d5e7e7, 0x2b2b192b, 0x2b2b19d5, 0x2b2be72b, 0x2b2be7d5,
++    0x2bd5192b, 0x2bd519d5, 0x2bd5e72b, 0x2bd5e7d5, 0xd52b192b, 0xd52b19d5, 0xd52be72b, 0xd52be7d5, 0xd5d5192b, 0xd5d519d5, 0xd5d5e72b, 0xd5d5e7d5,
++    0x2b2b2b08, 0x2b2b2bf8, 0x2b2bd508, 0x2b2bd5f8, 0x2bd52b08, 0x2bd52bf8, 0x2bd5d508, 0x2bd5d5f8, 0xd52b2b08, 0xd52b2bf8, 0xd52bd508, 0xd52bd5f8,
++    0xd5d52b08, 0xd5d52bf8, 0xd5d5d508, 0xd5d5d5f8, 0x2b2b2b19, 0x2b2b2be7, 0x2b2bd519, 0x2b2bd5e7, 0x2bd52b19, 0x2bd52be7, 0x2bd5d519, 0x2bd5d5e7,
++    0xd52b2b19, 0xd52b2be7, 0xd52bd519, 0xd52bd5e7, 0xd5d52b19, 0xd5d52be7, 0xd5d5d519, 0xd5d5d5e7, 0x2b2b2b2b, 0x2b2b2bd5, 0x2b2bd52b, 0x2b2bd5d5,
++    0x2bd52b2b, 0x2bd52bd5, 0x2bd5d52b, 0x2bd5d5d5, 0xd52b2b2b, 0xd52b2bd5, 0xd52bd52b, 0xd52bd5d5, 0xd5d52b2b, 0xd5d52bd5, 0xd5d5d52b, 0xd5d5d5d5,
++};
++
++// 16*(trits) of the lower and of the upper 4 weights of each grid entry
++constant uint iq2xxs_code[256] = {
++    0x00000000, 0x00000020, 0x00000040, 0x00000060, 0x00000080, 0x000000a0, 0x000000c0, 0x00000120, 0x00000140, 0x00000180, 0x000001a0, 0x000001c0,
++    0x000001e0, 0x00000240, 0x000002a0, 0x000002e0, 0x00000300, 0x00000360, 0x00000380, 0x000003e0, 0x000004a0, 0x00100010, 0x00100030, 0x00100090,
++    0x001000d0, 0x001001b0, 0x00100390, 0x00100450, 0x00200000, 0x00200020, 0x00200140, 0x00200380, 0x00300010, 0x00300030, 0x00300090, 0x00300130,
++    0x00300150, 0x003001b0, 0x003001d0, 0x00300210, 0x003002d0, 0x00300370, 0x00300390, 0x003003f0, 0x003004b0, 0x00400000, 0x00400020, 0x00400060,
++    0x00400120, 0x00400200, 0x00400340, 0x00400360, 0x00400400, 0x00500070, 0x00500090, 0x005001b0, 0x00500390, 0x005004b0, 0x00600000, 0x00600040,
++    0x00600060, 0x006000c0, 0x00600180, 0x006001c0, 0x006001e0, 0x00600240, 0x00600260, 0x006003c0, 0x00700030, 0x007001b0, 0x00800020, 0x008000c0,
++    0x00900010, 0x00900030, 0x00900090, 0x00900130, 0x009001b0, 0x009002d0, 0x00900390, 0x009003f0, 0x00900430, 0x00a00000, 0x00a00060, 0x00a00120,
++    0x00a00240, 0x00a002c0, 0x00a00360, 0x00b00150, 0x00b001f0, 0x00c00000, 0x00c00060, 0x00c00120, 0x00c00160, 0x00c00220, 0x00c00360, 0x00d000f0,
++    0x00d002f0, 0x00e00000, 0x00e000e0, 0x00f00010, 0x00f00030, 0x00f00090, 0x00f001b0, 0x00f00370, 0x01000000, 0x01000040, 0x01000480, 0x01100250,
++    0x01200000, 0x01200020, 0x01200080, 0x012001e0, 0x012002e0, 0x01200360, 0x01200380, 0x01300190, 0x01300210, 0x01400000, 0x01400020, 0x01500010,
++    0x01500030, 0x01500090, 0x015001b0, 0x01500290, 0x01600000, 0x016001c0, 0x01600300, 0x017003f0, 0x01800060, 0x01800120, 0x01800420, 0x01a001e0,
++    0x01b00010, 0x01b00030, 0x01b00090, 0x01b000f0, 0x01b00130, 0x01b00150, 0x01b001b0, 0x01b00210, 0x01b00290, 0x01b002d0, 0x01b00370, 0x01b00390,
++    0x01b003f0, 0x01c00000, 0x01c00120, 0x01c002e0, 0x01c00360, 0x01c003a0, 0x01d00010, 0x01d00090, 0x01d00210, 0x01d00290, 0x01d00330, 0x01e00000,
++    0x01e00060, 0x01e00120, 0x01e00360, 0x01e00460, 0x01f000b0, 0x01f00150, 0x02000000, 0x02100010, 0x02100030, 0x02100090, 0x021001b0, 0x021001f0,
++    0x02200000, 0x022002a0, 0x022002e0, 0x02200380, 0x023001f0, 0x023003f0, 0x02400000, 0x02400060, 0x024000a0, 0x02400100, 0x02400120, 0x02400360,
++    0x024003c0, 0x02500030, 0x025001d0, 0x025004b0, 0x02600400, 0x027003f0, 0x02700410, 0x02800080, 0x02900010, 0x02900270, 0x02a00000, 0x02a000a0,
++    0x02a00100, 0x02a00300, 0x02b001b0, 0x02c00060, 0x02d00030, 0x02d00090, 0x02d001b0, 0x02d00330, 0x02e00000, 0x02e00280, 0x02f000f0, 0x02f002d0,
++    0x03000000, 0x03000040, 0x03100090, 0x031000b0, 0x03100390, 0x033001d0, 0x03600000, 0x03600020, 0x03600080, 0x036001c0, 0x03600380, 0x03700030,
++    0x037000f0, 0x037001b0, 0x038000a0, 0x03900010, 0x03900030, 0x03900090, 0x039000d0, 0x039001b0, 0x039002d0, 0x03a00000, 0x03a00200, 0x03a00420,
++    0x03b00070, 0x03b001b0, 0x03b002d0, 0x03c00020, 0x03d00030, 0x03e000a0, 0x03f00030, 0x03f00090, 0x03f00150, 0x03f001b0, 0x03f00490, 0x040000e0,
++    0x04000360, 0x041001f0, 0x04200000, 0x04200140, 0x042001e0, 0x04300250, 0x04500370, 0x04600120, 0x04800020, 0x04800240, 0x048003a0, 0x04900070,
++    0x04a00000, 0x04b000f0, 0x04e00240, 0x04f00030,
++};
++constant uint iq2xs_code[512] = {
++    0x00000000, 0x00000020, 0x00000040, 0x00000060, 0x00000080, 0x000000a0, 0x000000c0, 0x000000e0, 0x00000100, 0x00000120, 0x00000140, 0x00000160,
++    0x00000180, 0x000001c0, 0x000001e0, 0x00000200, 0x00000220, 0x00000240, 0x00000260, 0x00000280, 0x000002a0, 0x000002e0, 0x00000300, 0x00000360,
++    0x00000380, 0x000003a0, 0x000003c0, 0x00000400, 0x00000420, 0x00000460, 0x00000480, 0x00100010, 0x00100030, 0x00100050, 0x00100070, 0x00100090,
++    0x001000b0, 0x001000d0, 0x001000f0, 0x00100110, 0x00100130, 0x00100150, 0x001001b0, 0x001001d0, 0x001001f0, 0x00100210, 0x00100250, 0x00100270,
++    0x001002d0, 0x00100330, 0x00100370, 0x00100390, 0x001003f0, 0x00200000, 0x00200020, 0x00200040, 0x00200060, 0x002000a0, 0x002000c0, 0x00200120,
++    0x002001c0, 0x002001e0, 0x00200240, 0x00200280, 0x00200360, 0x002003e0, 0x00300010, 0x00300030, 0x00300050, 0x00300070, 0x00300090, 0x003000b0,
++    0x003000d0, 0x003000f0, 0x00300130, 0x00300150, 0x003001b0, 0x003001d0, 0x003001f0, 0x00300210, 0x00300250, 0x00300270, 0x00300290, 0x003002d0,
++    0x00300370, 0x00300390, 0x003003f0, 0x00400000, 0x00400020, 0x00400040, 0x00400060, 0x004000a0, 0x004000c0, 0x00400120, 0x004001c0, 0x004001e0,
++    0x00400240, 0x004002e0, 0x00400360, 0x00500010, 0x00500030, 0x00500090, 0x00500170, 0x005001b0, 0x005001d0, 0x00500390, 0x00600000, 0x00600020,
++    0x00600040, 0x00600060, 0x00600080, 0x006000a0, 0x006000c0, 0x00600120, 0x00600160, 0x006001c0, 0x006001e0, 0x00600240, 0x006002a0, 0x00600360,
++    0x00600480, 0x00600500, 0x00700010, 0x00700030, 0x00700090, 0x007001b0, 0x00700370, 0x007003d0, 0x00800000, 0x00800120, 0x00800180, 0x00800440,
++    0x00800480, 0x00900010, 0x00900030, 0x00900050, 0x00900070, 0x00900090, 0x009000b0, 0x009000d0, 0x009000f0, 0x00900130, 0x00900150, 0x009001b0,
++    0x009001d0, 0x009001f0, 0x00900210, 0x00900250, 0x00900270, 0x009002d0, 0x00900350, 0x00900370, 0x00900390, 0x009003f0, 0x00a00000, 0x00a00020,
++    0x00a00040, 0x00a00060, 0x00a000a0, 0x00a000c0, 0x00a00120, 0x00a001c0, 0x00a001e0, 0x00a00240, 0x00a00360, 0x00a00420, 0x00a00440, 0x00b00010,
++    0x00b00030, 0x00b00050, 0x00b00090, 0x00b001b0, 0x00b002d0, 0x00c00000, 0x00c00020, 0x00c00040, 0x00c00060, 0x00c000a0, 0x00c000c0, 0x00c00120,
++    0x00c001c0, 0x00c001e0, 0x00c00220, 0x00c00240, 0x00c00300, 0x00c00360, 0x00d00010, 0x00d00030, 0x00d00090, 0x00d001b0, 0x00e00000, 0x00e000c0,
++    0x00e00220, 0x00f00010, 0x00f00030, 0x00f00090, 0x00f000b0, 0x00f001b0, 0x00f00270, 0x00f003b0, 0x01000000, 0x01000040, 0x01000320, 0x01100250,
++    0x011004f0, 0x01200000, 0x01200020, 0x01200040, 0x01200060, 0x01200080, 0x012000a0, 0x012000c0, 0x01200120, 0x012001c0, 0x012001e0, 0x01200240,
++    0x01200360, 0x01200480, 0x01300010, 0x01300030, 0x01300090, 0x013001b0, 0x01300210, 0x01300310, 0x01400000, 0x01400140, 0x01400360, 0x014004e0,
++    0x01500010, 0x01500030, 0x01500090, 0x01500190, 0x015001b0, 0x01600000, 0x016001c0, 0x01600260, 0x01600460, 0x01700010, 0x01700110, 0x017004d0,
++    0x01800000, 0x01800060, 0x01800080, 0x01800120, 0x01800280, 0x018003c0, 0x018004a0, 0x01900330, 0x019003f0, 0x01a00060, 0x01a00120, 0x01a00380,
++    0x01a003c0, 0x01a003e0, 0x01b00010, 0x01b00030, 0x01b00050, 0x01b00070, 0x01b00090, 0x01b000b0, 0x01b000d0, 0x01b000f0, 0x01b00130, 0x01b00150,
++    0x01b001b0, 0x01b001d0, 0x01b001f0, 0x01b00210, 0x01b00230, 0x01b00250, 0x01b00270, 0x01b002d0, 0x01b00310, 0x01b00370, 0x01b00390, 0x01b003f0,
++    0x01c00000, 0x01c00020, 0x01c00040, 0x01c00060, 0x01c000a0, 0x01c000c0, 0x01c00120, 0x01c001c0, 0x01c001e0, 0x01c00240, 0x01c00360, 0x01c003a0,
++    0x01c004a0, 0x01d00010, 0x01d00030, 0x01d00090, 0x01d000b0, 0x01d00190, 0x01d001b0, 0x01e00000, 0x01e00020, 0x01e00040, 0x01e00060, 0x01e000a0,
++    0x01e000c0, 0x01e00100, 0x01e00120, 0x01e001c0, 0x01e001e0, 0x01e00240, 0x01e00360, 0x01e00420, 0x01f00010, 0x01f00030, 0x01f00090, 0x01f00150,
++    0x01f001b0, 0x01f00470, 0x02000000, 0x02000080, 0x020001e0, 0x02000240, 0x02100010, 0x02100030, 0x02100090, 0x021001b0, 0x021001f0, 0x02100270,
++    0x021002f0, 0x02200000, 0x022000a0, 0x022001e0, 0x02200240, 0x02200340, 0x02300030, 0x02400000, 0x02400020, 0x02400040, 0x02400060, 0x024000a0,
++    0x024000c0, 0x02400120, 0x02400180, 0x024001c0, 0x024001e0, 0x02400240, 0x02400360, 0x02500010, 0x02500030, 0x02500090, 0x025000d0, 0x025001b0,
++    0x025001d0, 0x02600000, 0x026001e0, 0x02600500, 0x02700010, 0x02700030, 0x02700090, 0x02700130, 0x027001b0, 0x027002d0, 0x02700370, 0x02700490,
++    0x02800000, 0x02800060, 0x02800360, 0x028003c0, 0x02900130, 0x02900330, 0x02900490, 0x02a00000, 0x02a000c0, 0x02a001c0, 0x02a00240, 0x02a00460,
++    0x02b00110, 0x02b001b0, 0x02b001d0, 0x02c003a0, 0x02d00010, 0x02d00030, 0x02d00090, 0x02d001b0, 0x02d00270, 0x02d002f0, 0x02d003b0, 0x02d004f0,
++    0x02e00000, 0x02f00150, 0x02f00230, 0x02f00410, 0x03000000, 0x030000e0, 0x03100090, 0x031001b0, 0x031001f0, 0x031004b0, 0x03300010, 0x03300350,
++    0x03400160, 0x03500050, 0x03500270, 0x035002f0, 0x03600000, 0x03600020, 0x03600040, 0x03600060, 0x036000a0, 0x036000c0, 0x03600120, 0x036001a0,
++    0x036001c0, 0x036001e0, 0x03600240, 0x03600360, 0x03600380, 0x036004e0, 0x03600500, 0x03700010, 0x03700030, 0x03700050, 0x03700090, 0x037001b0,
++    0x03700250, 0x037002b0, 0x03800000, 0x03800120, 0x03800360, 0x03800380, 0x03800480, 0x038004e0, 0x03900010, 0x03900030, 0x03900090, 0x039000b0,
++    0x039000d0, 0x039001b0, 0x039002d0, 0x039003d0, 0x03a00000, 0x03a001e0, 0x03a004c0, 0x03b000f0, 0x03b00350, 0x03c00000, 0x03c00060, 0x03c00160,
++    0x03c002c0, 0x03c00360, 0x03c00380, 0x03c004e0, 0x03d00050, 0x03e00140, 0x03e00360, 0x03e003c0, 0x03e00440, 0x03e004e0, 0x03f00010, 0x03f00030,
++    0x03f00090, 0x03f001b0, 0x03f00290, 0x03f00390, 0x04000000, 0x04000140, 0x04000300, 0x04100290, 0x041003d0, 0x04200000, 0x04200040, 0x042001e0,
++    0x04200240, 0x042002a0, 0x04300190, 0x043003f0, 0x04300410, 0x044001c0, 0x04500250, 0x045004d0, 0x04600220, 0x047000d0, 0x047002d0, 0x04800000,
++    0x04800020, 0x04800060, 0x04800080, 0x04800120, 0x048001a0, 0x04800480, 0x04900250, 0x049002b0, 0x049004d0, 0x04a00000, 0x04a00020, 0x04a00060,
++    0x04a001a0, 0x04a00360, 0x04a00480, 0x04b001b0, 0x04b00430, 0x04d00310, 0x04d00450, 0x04e00080, 0x04e00120, 0x04e00140, 0x04e00180, 0x04e00480,
++    0x04e004e0, 0x04f00030, 0x04f00390, 0x04f003b0, 0x05000180, 0x050001a0, 0x05000400, 0x05000500,
++};
++constant uint iq2s_code[1024] = {
++    0x00000000, 0x00000020, 0x00000040, 0x00000060, 0x00000080, 0x000000a0, 0x000000c0, 0x000000e0, 0x00000100, 0x00000120, 0x00000140, 0x00000160,
++    0x00000180, 0x000001c0, 0x000001e0, 0x00000200, 0x00000220, 0x00000240, 0x00000260, 0x00000280, 0x000002a0, 0x000002e0, 0x00000300, 0x00000320,
++    0x00000340, 0x00000360, 0x00000380, 0x000003a0, 0x000003c0, 0x00000400, 0x00000420, 0x00000480, 0x000004c0, 0x00000500, 0x00100010, 0x00100030,
++    0x00100050, 0x00100070, 0x00100090, 0x001000b0, 0x001000d0, 0x001000f0, 0x00100130, 0x00100150, 0x001001b0, 0x001001d0, 0x001001f0, 0x00100210,
++    0x00100250, 0x00100270, 0x00100290, 0x001002b0, 0x001002d0, 0x00100310, 0x00100330, 0x00100370, 0x00100390, 0x001003f0, 0x00100410, 0x00100430,
++    0x00100490, 0x001004b0, 0x00200000, 0x00200020, 0x00200040, 0x00200060, 0x002000a0, 0x002000c0, 0x00200120, 0x002001a0, 0x002001c0, 0x002001e0,
++    0x00200200, 0x00200220, 0x00200240, 0x00200280, 0x00200360, 0x002003a0, 0x002003e0, 0x00200420, 0x002004a0, 0x00300010, 0x00300030, 0x00300050,
++    0x00300070, 0x00300090, 0x003000b0, 0x003000d0, 0x003000f0, 0x00300130, 0x00300150, 0x00300170, 0x00300190, 0x003001b0, 0x003001d0, 0x003001f0,
++    0x00300210, 0x00300230, 0x00300250, 0x00300270, 0x00300290, 0x003002b0, 0x003002d0, 0x003002f0, 0x00300310, 0x00300370, 0x00300390, 0x003003b0,
++    0x003003d0, 0x003003f0, 0x00300430, 0x00300450, 0x00300490, 0x003004b0, 0x00400000, 0x00400020, 0x00400040, 0x00400060, 0x00400080, 0x004000a0,
++    0x004000c0, 0x004000e0, 0x00400100, 0x00400120, 0x00400160, 0x00400180, 0x004001c0, 0x004001e0, 0x00400200, 0x00400220, 0x00400240, 0x00400260,
++    0x00400280, 0x004002a0, 0x004002e0, 0x00400300, 0x00400360, 0x00400380, 0x004003a0, 0x004003c0, 0x00400400, 0x00400420, 0x00400480, 0x00500010,
++    0x00500030, 0x00500050, 0x00500070, 0x00500090, 0x005000d0, 0x005001b0, 0x005001f0, 0x00500210, 0x00500250, 0x00500270, 0x005002d0, 0x00500370,
++    0x00500390, 0x005003f0, 0x00600000, 0x00600020, 0x00600040, 0x00600060, 0x006000a0, 0x006000c0, 0x006000e0, 0x00600100, 0x00600120, 0x00600160,
++    0x006001a0, 0x006001c0, 0x006001e0, 0x00600200, 0x00600220, 0x00600240, 0x00600260, 0x00600280, 0x006002a0, 0x006002e0, 0x00600300, 0x00600360,
++    0x006003a0, 0x00600420, 0x00600500, 0x00700010, 0x00700030, 0x00700090, 0x007000b0, 0x007000d0, 0x007000f0, 0x00700130, 0x007001b0, 0x007001f0,
++    0x00700210, 0x00700250, 0x00700270, 0x007002d0, 0x00700370, 0x007003f0, 0x00800000, 0x008000a0, 0x008000c0, 0x00800140, 0x00800180, 0x008001a0,
++    0x00800240, 0x00800460, 0x00900010, 0x00900030, 0x00900050, 0x00900070, 0x00900090, 0x009000b0, 0x009000d0, 0x009000f0, 0x00900130, 0x00900150,
++    0x00900170, 0x009001b0, 0x009001d0, 0x009001f0, 0x00900210, 0x00900250, 0x00900270, 0x00900290, 0x009002b0, 0x009002d0, 0x009002f0, 0x00900310,
++    0x00900330, 0x00900370, 0x00900390, 0x009003b0, 0x009003f0, 0x00900430, 0x00900450, 0x00900490, 0x009004b0, 0x00a00000, 0x00a00020, 0x00a00040,
++    0x00a00060, 0x00a00080, 0x00a000a0, 0x00a000c0, 0x00a000e0, 0x00a00100, 0x00a00120, 0x00a00140, 0x00a00160, 0x00a00180, 0x00a001c0, 0x00a001e0,
++    0x00a00200, 0x00a00220, 0x00a00240, 0x00a00260, 0x00a00280, 0x00a002a0, 0x00a002e0, 0x00a00300, 0x00a00360, 0x00a00380, 0x00a003a0, 0x00a003c0,
++    0x00a00400, 0x00a00420, 0x00b00010, 0x00b00030, 0x00b00070, 0x00b00090, 0x00b000d0, 0x00b00130, 0x00b00150, 0x00b001b0, 0x00b001f0, 0x00b00250,
++    0x00b00270, 0x00b00370, 0x00b00390, 0x00b003f0, 0x00c00000, 0x00c00020, 0x00c00040, 0x00c00060, 0x00c000a0, 0x00c000c0, 0x00c000e0, 0x00c00100,
++    0x00c00120, 0x00c00160, 0x00c00180, 0x00c001c0, 0x00c001e0, 0x00c00200, 0x00c00220, 0x00c00240, 0x00c00260, 0x00c00280, 0x00c002a0, 0x00c002e0,
++    0x00c00300, 0x00c00360, 0x00c00380, 0x00c003a0, 0x00c003c0, 0x00c00400, 0x00c00420, 0x00c00480, 0x00d00010, 0x00d00030, 0x00d00050, 0x00d00070,
++    0x00d00090, 0x00d000b0, 0x00d000d0, 0x00d000f0, 0x00d00130, 0x00d00150, 0x00d001b0, 0x00d001d0, 0x00d001f0, 0x00d00210, 0x00d00250, 0x00d00270,
++    0x00d002d0, 0x00d00370, 0x00d00390, 0x00d003f0, 0x00e00000, 0x00e00040, 0x00e00060, 0x00e000a0, 0x00e000c0, 0x00e00120, 0x00e001c0, 0x00e001e0,
++    0x00e00240, 0x00e00360, 0x00e00500, 0x00f00010, 0x00f00030, 0x00f00050, 0x00f00070, 0x00f00090, 0x00f000d0, 0x00f000f0, 0x00f00130, 0x00f001b0,
++    0x00f001d0, 0x00f001f0, 0x00f00210, 0x00f00250, 0x00f00270, 0x00f002d0, 0x00f00370, 0x00f00390, 0x01000000, 0x01000020, 0x01000040, 0x01000060,
++    0x010000a0, 0x010000c0, 0x01000120, 0x010001c0, 0x010001e0, 0x01000240, 0x01000340, 0x010004a0, 0x01100030, 0x01100090, 0x011001b0, 0x01100290,
++    0x01200000, 0x01200020, 0x01200040, 0x01200060, 0x012000a0, 0x012000c0, 0x012000e0, 0x01200100, 0x01200120, 0x01200160, 0x012001a0, 0x012001c0,
++    0x012001e0, 0x01200240, 0x01200260, 0x01200280, 0x01200300, 0x01200360, 0x012003e0, 0x01200420, 0x01200500, 0x01300010, 0x01300030, 0x01300090,
++    0x013000b0, 0x013000d0, 0x01300130, 0x013001b0, 0x013001d0, 0x013001f0, 0x01300250, 0x01300270, 0x013002d0, 0x01300370, 0x01300390, 0x013003f0,
++    0x01400000, 0x01400080, 0x01400140, 0x01400180, 0x014001a0, 0x014001e0, 0x01400240, 0x014003c0, 0x014003e0, 0x014004e0, 0x01500010, 0x01500030,
++    0x01500050, 0x01500070, 0x01500090, 0x015000d0, 0x015000f0, 0x01500130, 0x01500150, 0x015001b0, 0x015001d0, 0x015001f0, 0x01500210, 0x01500250,
++    0x01500270, 0x015002d0, 0x01500370, 0x01500390, 0x015003f0, 0x01600000, 0x01600040, 0x01600060, 0x016000a0, 0x016000c0, 0x01600120, 0x016001c0,
++    0x016001e0, 0x01600240, 0x01600320, 0x01600360, 0x01700010, 0x01700030, 0x01700090, 0x017001b0, 0x017002b0, 0x01800000, 0x01800040, 0x018000a0,
++    0x018000c0, 0x018001c0, 0x018001e0, 0x01800240, 0x018003e0, 0x01800500, 0x01900010, 0x01900030, 0x01900090, 0x01900430, 0x01a00080, 0x01a00140,
++    0x01a00300, 0x01a003c0, 0x01a003e0, 0x01b00010, 0x01b00030, 0x01b00050, 0x01b00070, 0x01b00090, 0x01b000b0, 0x01b000d0, 0x01b000f0, 0x01b00110,
++    0x01b00130, 0x01b00150, 0x01b00170, 0x01b001b0, 0x01b001d0, 0x01b001f0, 0x01b00210, 0x01b00230, 0x01b00250, 0x01b00270, 0x01b00290, 0x01b002b0,
++    0x01b002d0, 0x01b002f0, 0x01b00310, 0x01b00370, 0x01b00390, 0x01b003f0, 0x01b00430, 0x01b00450, 0x01b00490, 0x01b004b0, 0x01c00000, 0x01c00020,
++    0x01c00040, 0x01c00060, 0x01c000a0, 0x01c000c0, 0x01c000e0, 0x01c00100, 0x01c00120, 0x01c00140, 0x01c00160, 0x01c001c0, 0x01c001e0, 0x01c00200,
++    0x01c00220, 0x01c00240, 0x01c00260, 0x01c00280, 0x01c002a0, 0x01c002e0, 0x01c00300, 0x01c00360, 0x01c00380, 0x01c003a0, 0x01c003c0, 0x01c00400,
++    0x01c00420, 0x01c00480, 0x01d00010, 0x01d00030, 0x01d00090, 0x01d000b0, 0x01d000d0, 0x01d000f0, 0x01d00150, 0x01d001b0, 0x01d001f0, 0x01d00210,
++    0x01d00250, 0x01d00270, 0x01d002d0, 0x01d00370, 0x01d00390, 0x01e00000, 0x01e00020, 0x01e00040, 0x01e00060, 0x01e00080, 0x01e000a0, 0x01e000c0,
++    0x01e000e0, 0x01e00100, 0x01e00120, 0x01e00140, 0x01e00160, 0x01e00180, 0x01e001c0, 0x01e001e0, 0x01e00200, 0x01e00220, 0x01e00240, 0x01e00260,
++    0x01e00280, 0x01e002a0, 0x01e002e0, 0x01e00300, 0x01e00360, 0x01e00380, 0x01e003a0, 0x01e003c0, 0x01e00400, 0x01e00420, 0x01e00480, 0x01f00010,
++    0x01f00030, 0x01f00050, 0x01f00070, 0x01f00090, 0x01f000b0, 0x01f000d0, 0x01f000f0, 0x01f00130, 0x01f00150, 0x01f001b0, 0x01f001d0, 0x01f001f0,
++    0x01f00210, 0x01f00250, 0x01f00270, 0x01f002d0, 0x01f00350, 0x01f00370, 0x01f00390, 0x01f003f0, 0x02000000, 0x02000020, 0x02000040, 0x02000060,
++    0x020000a0, 0x020000c0, 0x02000120, 0x020001c0, 0x020001e0, 0x02000240, 0x02000360, 0x020004c0, 0x02100010, 0x02100030, 0x02100070, 0x02100090,
++    0x021000b0, 0x021000d0, 0x021000f0, 0x02100130, 0x02100150, 0x021001b0, 0x021001d0, 0x021001f0, 0x02100210, 0x02100250, 0x02100270, 0x021002d0,
++    0x02100390, 0x021003f0, 0x02200000, 0x02200020, 0x02200040, 0x02200060, 0x022000a0, 0x022000c0, 0x02200120, 0x022001c0, 0x022001e0, 0x02200240,
++    0x02200360, 0x02200440, 0x02300010, 0x02300030, 0x02300090, 0x023001b0, 0x02400000, 0x02400020, 0x02400040, 0x02400060, 0x024000a0, 0x024000c0,
++    0x024000e0, 0x02400100, 0x02400120, 0x02400140, 0x02400160, 0x02400180, 0x024001c0, 0x024001e0, 0x02400200, 0x02400220, 0x02400240, 0x02400260,
++    0x02400280, 0x024002a0, 0x024002e0, 0x02400300, 0x02400360, 0x02400380, 0x024003a0, 0x024003c0, 0x02400400, 0x02400420, 0x02500010, 0x02500030,
++    0x02500050, 0x02500070, 0x02500090, 0x025000b0, 0x025000d0, 0x025000f0, 0x02500130, 0x02500150, 0x025001b0, 0x025001d0, 0x025001f0, 0x02500210,
++    0x02500250, 0x02500270, 0x025002d0, 0x02500370, 0x02500390, 0x025003f0, 0x02600000, 0x02600040, 0x02600060, 0x026000a0, 0x026000c0, 0x02600120,
++    0x026001c0, 0x026001e0, 0x02600240, 0x02600340, 0x02600360, 0x02700010, 0x02700030, 0x02700050, 0x02700070, 0x02700090, 0x027000b0, 0x027000d0,
++    0x027000f0, 0x02700130, 0x02700150, 0x027001b0, 0x027001d0, 0x027001f0, 0x02700210, 0x02700250, 0x02700270, 0x027002d0, 0x02700370, 0x02700390,
++    0x027003f0, 0x02800000, 0x02800020, 0x02800040, 0x02800060, 0x028000a0, 0x028000c0, 0x02800120, 0x028001c0, 0x028001e0, 0x02800240, 0x02800360,
++    0x02900010, 0x02900030, 0x02900090, 0x02900170, 0x029001b0, 0x02a00000, 0x02a00020, 0x02a00040, 0x02a00060, 0x02a000a0, 0x02a000c0, 0x02a00120,
++    0x02a001c0, 0x02a001e0, 0x02a00240, 0x02a002c0, 0x02a00360, 0x02b00010, 0x02b00030, 0x02b00090, 0x02b001b0, 0x02c00000, 0x02c00100, 0x02c003a0,
++    0x02c004e0, 0x02d00010, 0x02d00030, 0x02d00050, 0x02d00090, 0x02d000b0, 0x02d000d0, 0x02d000f0, 0x02d00130, 0x02d00150, 0x02d001b0, 0x02d001f0,
++    0x02d00210, 0x02d00250, 0x02d00270, 0x02d002d0, 0x02d00390, 0x02d003f0, 0x02e00000, 0x02e00020, 0x02e00040, 0x02e00060, 0x02e000a0, 0x02e000c0,
++    0x02e00120, 0x02e001c0, 0x02e001e0, 0x02e00240, 0x02e00360, 0x02e00460, 0x02f00030, 0x02f00090, 0x02f001b0, 0x02f00290, 0x02f00490, 0x03000000,
++    0x03000040, 0x03000060, 0x030000a0, 0x030000c0, 0x03000120, 0x030001c0, 0x030001e0, 0x03000240, 0x03000360, 0x03100010, 0x03100030, 0x03100090,
++    0x031001b0, 0x03100230, 0x03100330, 0x03100410, 0x03200000, 0x03200420, 0x03300010, 0x03300030, 0x03300090, 0x03300310, 0x03300450, 0x03400000,
++    0x034001a0, 0x035001d0, 0x03500490, 0x03600000, 0x03600020, 0x03600040, 0x03600060, 0x036000a0, 0x036000c0, 0x03600100, 0x03600120, 0x03600160,
++    0x036001c0, 0x036001e0, 0x03600240, 0x03600260, 0x03600280, 0x036002a0, 0x036002e0, 0x03600360, 0x036003a0, 0x03600400, 0x03600420, 0x03700010,
++    0x03700030, 0x03700070, 0x03700090, 0x037000b0, 0x037000d0, 0x037000f0, 0x03700130, 0x03700150, 0x037001b0, 0x037001d0, 0x037001f0, 0x03700210,
++    0x03700250, 0x03700270, 0x03700370, 0x03700390, 0x037003f0, 0x037004f0, 0x03800000, 0x03800040, 0x03800080, 0x038000a0, 0x038000c0, 0x038001c0,
++    0x038001e0, 0x03800240, 0x03900010, 0x03900030, 0x03900050, 0x03900070, 0x03900090, 0x039000b0, 0x039000d0, 0x039000f0, 0x03900130, 0x039001b0,
++    0x039001d0, 0x039001f0, 0x03900210, 0x03900250, 0x03900270, 0x039002d0, 0x03900370, 0x03900390, 0x039003f0, 0x03a00000, 0x03a00020, 0x03a00040,
++    0x03a00060, 0x03a000a0, 0x03a000c0, 0x03a00120, 0x03a001c0, 0x03a001e0, 0x03a00240, 0x03a00360, 0x03a003e0, 0x03b00010, 0x03b00030, 0x03b00090,
++    0x03b00190, 0x03b001b0, 0x03c00000, 0x03c00040, 0x03c000a0, 0x03c000c0, 0x03c001c0, 0x03c001e0, 0x03c00240, 0x03c004a0, 0x03d00010, 0x03d00030,
++    0x03d001b0, 0x03d00310, 0x03e00140, 0x03e002a0, 0x03e002c0, 0x03e00380, 0x03e004a0, 0x03f00010, 0x03f00030, 0x03f00070, 0x03f00090, 0x03f000b0,
++    0x03f000d0, 0x03f000f0, 0x03f00150, 0x03f001b0, 0x03f001d0, 0x03f001f0, 0x03f00210, 0x03f00250, 0x03f00270, 0x03f002d0, 0x03f00370, 0x03f00390,
++    0x03f003f0, 0x04000000, 0x04000040, 0x040000a0, 0x040000c0, 0x040001c0, 0x040001e0, 0x04000240, 0x040002c0, 0x04100010, 0x04100030, 0x04100090,
++    0x041001b0, 0x041004d0, 0x04200000, 0x04200020, 0x04200040, 0x04200060, 0x042000a0, 0x042000c0, 0x04200120, 0x042001c0, 0x042001e0, 0x04200240,
++    0x04200360, 0x04200440, 0x04300010, 0x04300030, 0x04300090, 0x043001b0, 0x04300450, 0x04300490, 0x04400000, 0x04400200, 0x04400300, 0x04500010,
++    0x04500030, 0x04500090, 0x04500170, 0x045001b0, 0x045004f0, 0x04600000, 0x04600220, 0x04600260, 0x047003f0, 0x04800000, 0x04800040, 0x04800080,
++    0x048000c0, 0x04800140, 0x048001a0, 0x048001c0, 0x048001e0, 0x04800240, 0x048004a0, 0x04800500, 0x049001b0, 0x04900310, 0x04a00020, 0x04a00080,
++    0x04a00140, 0x04a00180, 0x04a001a0, 0x04a00380, 0x04a003c0, 0x04a003e0, 0x04a004e0, 0x04b00010, 0x04b00030, 0x04b00090, 0x04b001b0, 0x04b003d0,
++    0x04b004b0, 0x04c00000, 0x04c00100, 0x04d00250, 0x04e00080, 0x04e00180, 0x04e004a0, 0x04f00270, 0x04f003b0, 0x05000060, 0x05000080, 0x05000120,
++    0x05000140, 0x05000180, 0x050003c0, 0x05000500,
++};
++
++// ternary weights: 4 weights as snorm8 for each trit code, and the two codes of each grid entry
++constant uint iq1_trits[84] = {
++    0x81818181, 0x81818100, 0x8181817f, 0x81810081, 0x81810000, 0x8181007f, 0x81817f81, 0x81817f00, 0x81817f7f, 0x81008181, 0x81008100, 0x8100817f,
++    0x81000081, 0x81000000, 0x8100007f, 0x81007f81, 0x81007f00, 0x81007f7f, 0x817f8181, 0x817f8100, 0x817f817f, 0x817f0081, 0x817f0000, 0x817f007f,
++    0x817f7f81, 0x817f7f00, 0x817f7f7f, 0x00818181, 0x00818100, 0x0081817f, 0x00810081, 0x00810000, 0x0081007f, 0x00817f81, 0x00817f00, 0x00817f7f,
++    0x00008181, 0x00008100, 0x0000817f, 0x00000081, 0x00000000, 0x0000007f, 0x00007f81, 0x00007f00, 0x00007f7f, 0x007f8181, 0x007f8100, 0x007f817f,
++    0x007f0081, 0x007f0000, 0x007f007f, 0x007f7f81, 0x007f7f00, 0x007f7f7f, 0x7f818181, 0x7f818100, 0x7f81817f, 0x7f810081, 0x7f810000, 0x7f81007f,
++    0x7f817f81, 0x7f817f00, 0x7f817f7f, 0x7f008181, 0x7f008100, 0x7f00817f, 0x7f000081, 0x7f000000, 0x7f00007f, 0x7f007f81, 0x7f007f00, 0x7f007f7f,
++    0x7f7f8181, 0x7f7f8100, 0x7f7f817f, 0x7f7f0081, 0x7f7f0000, 0x7f7f007f, 0x7f7f7f81, 0x7f7f7f00, 0x7f7f7f7f, 0x00000000, 0x00000000, 0x00000000,
++};
++constant uint iq1_code[1024] = {
++    0x00020000, 0x00060004, 0x000a0008, 0x0012000d, 0x00180014, 0x001f001a, 0x00270025, 0x00310029, 0x00380036, 0x003e003c, 0x00480043, 0x004e004a,
++    0x01030050, 0x010a0104, 0x010e010c, 0x01110110, 0x011c0116, 0x01220120, 0x01280126, 0x012e012c, 0x01320130, 0x013a0133, 0x01420140, 0x014c0144,
++    0x02020200, 0x02080206, 0x0212020d, 0x02180214, 0x021f021a, 0x022b0225, 0x02340230, 0x02380236, 0x023e023c, 0x02430240, 0x02480246, 0x024e024a,
++    0x030a0250, 0x030e030c, 0x031c0316, 0x03280322, 0x0330032c, 0x03400331, 0x034c0346, 0x04030401, 0x04050404, 0x040f040d, 0x04190411, 0x041f041b,
++    0x04240423, 0x04270425, 0x04290428, 0x042d042b, 0x0431042f, 0x04350433, 0x04400437, 0x04450443, 0x04490447, 0x044c044b, 0x044f044d, 0x0510050c,
++    0x051e051c, 0x05260524, 0x052a0528, 0x052e052d, 0x05340532, 0x0540053a, 0x05460542, 0x06020600, 0x06080606, 0x0612060d, 0x06180614, 0x061f061a,
++    0x06290625, 0x06360631, 0x063c0638, 0x0643063e, 0x064a0648, 0x0650064e, 0x070a0704, 0x0710070c, 0x07160715, 0x0724071c, 0x07280725, 0x0730072e,
++    0x07400734, 0x07440742, 0x074c0746, 0x08020800, 0x08080806, 0x0812080d, 0x08180814, 0x081f081a, 0x082b0825, 0x0831082e, 0x08380836, 0x083c083a,
++    0x0843083e, 0x084a0848, 0x0850084e, 0x090a0909, 0x0910090c, 0x09160915, 0x091e091c, 0x09280924, 0x092e092a, 0x09310930, 0x09400934, 0x09440942,
++    0x094c0949, 0x0a030a01, 0x0a070a05, 0x0a0b0a09, 0x0a0f0a0d, 0x0a150a13, 0x0a1f0a19, 0x0a240a23, 0x0a260a25, 0x0a280a27, 0x0a2b0a29, 0x0a310a2d,
++    0x0a410a39, 0x0a490a43, 0x0b0a0a4b, 0x0b0e0b0c, 0x0b1b0b16, 0x0b220b20, 0x0b280b26, 0x0b2c0b2a, 0x0b320b30, 0x0b400b3a, 0x0b440b42, 0x0c010b4c,
++    0x0c070c05, 0x0c0d0c0c, 0x0c100c0f, 0x0c170c13, 0x0c1f0c1c, 0x0c210c20, 0x0c250c23, 0x0c280c27, 0x0c2b0c29, 0x0c310c2f, 0x0c390c33, 0x0c3f0c3d,
++    0x0c430c42, 0x0c460c45, 0x0c490c47, 0x0c4c0c4b, 0x0d020c4f, 0x0d080d04, 0x0d0c0d0a, 0x0d0e0d0d, 0x0d120d10, 0x0d160d14, 0x0d1a0d18, 0x0d1e0d1c,
++    0x0d200d1f, 0x0d260d25, 0x0d280d27, 0x0d2b0d29, 0x0d2e0d2c, 0x0d310d30, 0x0d340d32, 0x0d380d36, 0x0d3a0d39, 0x0d3e0d3c, 0x0d400d3f, 0x0d430d42,
++    0x0d460d44, 0x0d480d47, 0x0d4c0d4a, 0x0e030e01, 0x0e050e04, 0x0e0e0e0d, 0x0e110e0f, 0x0e170e13, 0x0e1d0e1b, 0x0e1f0e1e, 0x0e230e21, 0x0e280e25,
++    0x0e2a0e29, 0x0e2e0e2b, 0x0e310e30, 0x0e340e33, 0x0e3b0e35, 0x0e410e3e, 0x0e4b0e43, 0x0f0a0e4f, 0x0f160f0e, 0x0f1e0f1c, 0x0f220f20, 0x0f280f24,
++    0x0f2c0f2a, 0x0f2e0f2d, 0x0f320f30, 0x0f3a0f34, 0x0f420f40, 0x10090f4c, 0x100d100b, 0x10131011, 0x101d1016, 0x101f101e, 0x10251021, 0x10281027,
++    0x102b1029, 0x102d102c, 0x10351031, 0x1040103d, 0x10431041, 0x10491045, 0x104f104d, 0x110e1107, 0x11171115, 0x1120111e, 0x11241122, 0x11281126,
++    0x112e112a, 0x11341132, 0x1140113a, 0x11471144, 0x12021200, 0x12081206, 0x1212120d, 0x12161214, 0x121a1218, 0x1225121f, 0x122e122b, 0x12361231,
++    0x123c1238, 0x1243123e, 0x124a1248, 0x124e124c, 0x13041250, 0x130c130a, 0x13161310, 0x131e131d, 0x13281322, 0x132c132a, 0x1330132e, 0x13321331,
++    0x133f133a, 0x13461344, 0x1401134c, 0x14081406, 0x140d140a, 0x14141412, 0x141a1418, 0x1425141f, 0x142b1429, 0x14371431, 0x143e143c, 0x14431440,
++    0x144a1448, 0x1450144e, 0x150c1504, 0x1510150e, 0x151e1516, 0x1520151f, 0x15261522, 0x152a1528, 0x1532152c, 0x1540153a, 0x15461542, 0x154c1549,
++    0x160d1607, 0x16191613, 0x161f161b, 0x16251621, 0x16281627, 0x162f162b, 0x16331631, 0x163f163d, 0x16431642, 0x16471645, 0x164b1649, 0x164f164d,
++    0x17091704, 0x1710170b, 0x171c1716, 0x17281722, 0x172e172d, 0x17391734, 0x173f173b, 0x18001747, 0x18061802, 0x180d1808, 0x18141812, 0x181a1818,
++    0x1825181f, 0x18311827, 0x18381836, 0x183e183c, 0x184a1848, 0x1850184e, 0x190a1907, 0x1910190c, 0x19201916, 0x19261922, 0x192e1928, 0x19321930,
++    0x193a1934, 0x1944193f, 0x194b1946, 0x1a00194c, 0x1a061a02, 0x1a121a08, 0x1a181a14, 0x1a1f1a1a, 0x1a291a25, 0x1a311a2b, 0x1a381a36, 0x1a3e1a3c,
++    0x1a481a43, 0x1a4e1a4a, 0x1b041a50, 0x1b0e1b0a, 0x1b221b16, 0x1b281b26, 0x1b2c1b2a, 0x1b301b2e, 0x1b421b32, 0x1b491b46, 0x1c001b4d, 0x1c031c01,
++    0x1c071c05, 0x1c0d1c0b, 0x1c0f1c0e, 0x1c131c11, 0x1c191c17, 0x1c211c1f, 0x1c251c23, 0x1c281c27, 0x1c2b1c29, 0x1c311c2c, 0x1c351c33, 0x1c391c37,
++    0x1c3f1c3b, 0x1c431c41, 0x1c491c48, 0x1d041c4a, 0x1d0c1d0a, 0x1d161d0e, 0x1d261d1c, 0x1d2c1d28, 0x1d341d30, 0x1d421d3d, 0x1e011d4c, 0x1e101e0d,
++    0x1e1f1e19, 0x1e231e21, 0x1e271e25, 0x1e291e28, 0x1e2f1e2e, 0x1e331e31, 0x1e371e35, 0x1e3d1e3b, 0x1e411e3f, 0x1e481e43, 0x1e4f1e49, 0x1f021f01,
++    0x1f081f04, 0x1f0c1f0a, 0x1f0e1f0d, 0x1f121f10, 0x1f1a1f16, 0x1f1e1f1c, 0x1f201f1f, 0x1f241f22, 0x1f271f25, 0x1f291f28, 0x1f2b1f2a, 0x1f301f2e,
++    0x1f321f31, 0x1f381f34, 0x1f3a1f39, 0x1f401f3c, 0x1f431f42, 0x1f461f44, 0x1f4c1f47, 0x1f501f4e, 0x20042001, 0x200c2007, 0x200f200d, 0x20132011,
++    0x20192015, 0x201d201b, 0x2021201f, 0x20252024, 0x20282026, 0x202b2029, 0x2031202f, 0x20372033, 0x203e203a, 0x20432042, 0x204b2049, 0x2104204d,
++    0x210d210a, 0x21162111, 0x2122211d, 0x21282124, 0x212e212a, 0x21322130, 0x213a2134, 0x21422140, 0x21462144, 0x2201214c, 0x22052204, 0x22092208,
++    0x220d220c, 0x2213220f, 0x22172215, 0x221f221b, 0x22252223, 0x22272226, 0x22292228, 0x222d222b, 0x2231222f, 0x22352232, 0x223d223b, 0x22432241,
++    0x22452244, 0x224b2249, 0x224f224d, 0x231e230e, 0x23222320, 0x232a2328, 0x2330232c, 0x23422334, 0x2401234c, 0x24042403, 0x24072405, 0x240d240b,
++    0x24132411, 0x24192415, 0x241f241b, 0x24252421, 0x24282427, 0x242b2429, 0x24332431, 0x243d243b, 0x24452443, 0x24492448, 0x244f244d, 0x25062504,
++    0x25082507, 0x250c250a, 0x250e250d, 0x2510250f, 0x25162512, 0x25182517, 0x251c251a, 0x251f251e, 0x25222520, 0x25252524, 0x25272526, 0x25292528,
++    0x252b252a, 0x252e252c, 0x25312530, 0x25342532, 0x253a2538, 0x25422540, 0x25442543, 0x25482546, 0x2550254c, 0x26052601, 0x260d260b, 0x26132611,
++    0x261d2615, 0x2623261f, 0x26272625, 0x26292628, 0x262f262b, 0x263a2631, 0x2641263f, 0x26462643, 0x264b2647, 0x27042703, 0x270c270a, 0x270e270d,
++    0x2710270f, 0x27162713, 0x271a2718, 0x271e271c, 0x2720271f, 0x27232722, 0x27252724, 0x27282727, 0x272a2729, 0x272c272b, 0x272f272e, 0x27312730,
++    0x27342732, 0x273c2736, 0x2740273e, 0x27432742, 0x27462744, 0x274b2749, 0x2750274c, 0x28022801, 0x28042803, 0x28072805, 0x280a2809, 0x280c280b,
++    0x280e280d, 0x28112810, 0x28152813, 0x28172816, 0x281b2819, 0x281d281c, 0x281f281e, 0x28212820, 0x28242822, 0x28262825, 0x28282827, 0x282a2829,
++    0x282c282b, 0x282e282d, 0x28312830, 0x28332832, 0x28352834, 0x28392837, 0x283d283a, 0x283f283e, 0x28422840, 0x28442843, 0x28462845, 0x284b2849,
++    0x284d284c, 0x2900284f, 0x29022901, 0x29052903, 0x29072906, 0x290c290a, 0x290f290d, 0x29122910, 0x29142913, 0x29162915, 0x29182917, 0x291c2919,
++    0x2920291f, 0x29222921, 0x29242923, 0x29262925, 0x29282927, 0x292a2929, 0x292c292b, 0x2930292e, 0x29342931, 0x293a2938, 0x293c293b, 0x293e293d,
++    0x29432940, 0x294a2947, 0x294d294c, 0x294f294e, 0x2a042a03, 0x2a072a05, 0x2a0d2a09, 0x2a132a0f, 0x2a1f2a1a, 0x2a232a21, 0x2a272a25, 0x2a292a28,
++    0x2a2b2a2a, 0x2a2f2a2d, 0x2a312a30, 0x2a3d2a38, 0x2a412a3f, 0x2a452a43, 0x2a4f2a49, 0x2b022b01, 0x2b082b04, 0x2b0c2b0a, 0x2b0e2b0d, 0x2b162b10,
++    0x2b1e2b1c, 0x2b202b1f, 0x2b242b22, 0x2b262b25, 0x2b282b27, 0x2b2a2b29, 0x2b2c2b2b, 0x2b302b2e, 0x2b322b31, 0x2b372b34, 0x2b3d2b3a, 0x2b422b40,
++    0x2b442b43, 0x2b462b45, 0x2c032b4c, 0x2c0d2c06, 0x2c122c11, 0x2c172c16, 0x2c1f2c19, 0x2c222c21, 0x2c282c25, 0x2c2a2c29, 0x2c2f2c2b, 0x2c332c31,
++    0x2c372c35, 0x2c412c3e, 0x2c442c43, 0x2c472c45, 0x2d042c49, 0x2d0e2d0c, 0x2d162d10, 0x2d242d1e, 0x2d292d28, 0x2d2c2d2a, 0x2d302d2e, 0x2d342d32,
++    0x2d442d37, 0x2e012d4c, 0x2e052e03, 0x2e0b2e07, 0x2e132e0d, 0x2e172e14, 0x2e1f2e19, 0x2e252e22, 0x2e292e28, 0x2e312e2b, 0x2e352e32, 0x2e3e2e39,
++    0x2e432e41, 0x2e4d2e49, 0x2f0a2e4f, 0x2f102f0e, 0x2f1c2f1b, 0x2f282f20, 0x2f2a2f29, 0x2f3a2f2d, 0x2f442f40, 0x300a2f4c, 0x300d300b, 0x3011300e,
++    0x30173013, 0x301b3019, 0x301f301d, 0x30233021, 0x30273025, 0x30293028, 0x302c302b, 0x302f302d, 0x30393031, 0x303d303a, 0x3041303f, 0x30433042,
++    0x30453044, 0x30493047, 0x304f304b, 0x31063104, 0x310a3108, 0x310e310d, 0x311e3110, 0x3120311f, 0x31243122, 0x31273125, 0x31293128, 0x312e312b,
++    0x31313130, 0x31343132, 0x313d313b, 0x3140313e, 0x31443143, 0x31473146, 0x314c314a, 0x314e314d, 0x32073202, 0x3212320d, 0x32183217, 0x321b3219,
++    0x3221321f, 0x32253223, 0x32283227, 0x322a3229, 0x322d322c, 0x32333231, 0x32383236, 0x323e323a, 0x32443242, 0x32463245, 0x324b3248, 0x3250324d,
++    0x3310330e, 0x331c3316, 0x33283326, 0x332e332c, 0x333a3334, 0x33453340, 0x3401334d, 0x34093403, 0x3413340d, 0x34173415, 0x341b3419, 0x341f341c,
++    0x34213420, 0x34273425, 0x34293428, 0x342d342b, 0x34353431, 0x34393438, 0x3443343e, 0x344b3449, 0x344f344c, 0x350e350a, 0x351c350f, 0x3522351e,
++    0x35283524, 0x352c352a, 0x35313530, 0x353b3534, 0x35453542, 0x354d3547, 0x36023600, 0x36083606, 0x36143612, 0x361a3618, 0x3624361f, 0x36273625,
++    0x362b3629, 0x36363631, 0x363c3638, 0x3643363e, 0x364a3648, 0x3650364e, 0x370a3704, 0x370e370c, 0x37163710, 0x371e371c, 0x37243722, 0x37283726,
++    0x372a3729, 0x3730372b, 0x37343732, 0x373d373a, 0x37443742, 0x374c3746, 0x38023800, 0x38083806, 0x3812380d, 0x38183814, 0x3825381a, 0x382b3827,
++    0x38363831, 0x383c3838, 0x3843383e, 0x384a3848, 0x3850384e, 0x3910390c, 0x391e391c, 0x39283925, 0x392e392c, 0x39343930, 0x39463942, 0x3a073a01,
++    0x3a0d3a0b, 0x3a173a11, 0x3a1b3a19, 0x3a1f3a1c, 0x3a253a21, 0x3a283a27, 0x3a2b3a29, 0x3a313a2c, 0x3a333a32, 0x3a373a35, 0x3a3b3a39, 0x3a3f3a3d,
++    0x3a433a41, 0x3a4d3a45, 0x3b0e3b0a, 0x3b163b10, 0x3b1e3b1c, 0x3b233b22, 0x3b283b24, 0x3b2c3b2b, 0x3b323b2e, 0x3b3a3b35, 0x3b473b40, 0x3c003b4b,
++    0x3c063c02, 0x3c0d3c08, 0x3c143c12, 0x3c1a3c18, 0x3c1f3c1c, 0x3c273c25, 0x3c313c2b, 0x3c363c34, 0x3c3c3c38, 0x3c433c3e, 0x3c4a3c48, 0x3c503c4e,
++    0x3d053d04, 0x3d0c3d0a, 0x3d163d0e, 0x3d1e3d1c, 0x3d223d20, 0x3d263d24, 0x3d2c3d28, 0x3d303d2e, 0x3d443d3a, 0x3d4c3d46, 0x3e023e00, 0x3e083e06,
++    0x3e123e0d, 0x3e183e14, 0x3e1f3e1a, 0x3e273e25, 0x3e363e29, 0x3e3c3e38, 0x3e433e3e, 0x3e4a3e48, 0x3e503e4e, 0x3f0a3f04, 0x3f0f3f0e, 0x3f163f10,
++    0x3f203f1c, 0x3f283f22, 0x3f2c3f2a, 0x3f353f34, 0x3f403f3a, 0x3f443f42, 0x3f4c3f46, 0x40034001, 0x40074005, 0x400d4009, 0x4011400f, 0x40154013,
++    0x40194017, 0x401f401b, 0x40254024, 0x40284027, 0x402b4029, 0x4031402f, 0x403b4039, 0x40434041, 0x40494045, 0x404d404b, 0x4104404f, 0x410c410a,
++    0x41164110, 0x4120411e, 0x41244122, 0x41284126, 0x4132412a, 0x413a4134, 0x41444142, 0x4201414f, 0x42054203, 0x420d4209, 0x4217420f, 0x4223421b,
++    0x42274225, 0x42294228, 0x422b422a, 0x422e422d, 0x4231422f, 0x423b4239, 0x42424241, 0x42454243, 0x424f4249, 0x43044300, 0x43084306, 0x430a4309,
++    0x430d430c, 0x4310430e, 0x43164313, 0x431a4319, 0x431e431c, 0x4320431f, 0x43244322, 0x43264325, 0x43284327, 0x432a4329, 0x432c432b, 0x4330432e,
++    0x43324331, 0x43374334, 0x433c433a, 0x43414340, 0x43434342, 0x43464344, 0x43484347, 0x434c434a, 0x4350434e, 0x44034401, 0x440d4409, 0x44124410,
++    0x44194417, 0x4421441f, 0x44254422, 0x44284426, 0x442b4429, 0x44334431, 0x44394438, 0x443e443d, 0x44424441, 0x444b4443, 0x444f444d, 0x450e4504,
++    0x45164510, 0x4520451c, 0x45264524, 0x45294528, 0x4530452c, 0x453a4531, 0x45444540, 0x454c4546, 0x46054603, 0x46094607, 0x460d460b, 0x4611460f,
++    0x46134612, 0x46174615, 0x461d461b, 0x4621461f, 0x46254623, 0x46284627, 0x462b4629, 0x4631462f, 0x46354632, 0x46394637, 0x4641463f, 0x46474643,
++    0x464d4649, 0x470d4704, 0x471e4716, 0x47224720, 0x47284724, 0x472e472a, 0x4740473a, 0x47434742, 0x48004744, 0x48064802, 0x480d4808, 0x48144812,
++    0x481a4818, 0x4825481f, 0x48294827, 0x4836482b, 0x483c4838, 0x4843483e, 0x484a4848, 0x4850484e, 0x49074904, 0x490c490a, 0x4910490e, 0x49204911,
++    0x49254922, 0x492a4928, 0x492e492c, 0x493a4930, 0x4941493f, 0x49464944, 0x4a064a02, 0x4a094a08, 0x4a144a10, 0x4a1a4a18, 0x4a254a1f, 0x4a2b4a29,
++    0x4a364a31, 0x4a3c4a38, 0x4a434a3e, 0x4a4a4a48, 0x4a504a4e, 0x4b164b10, 0x4b1e4b1c, 0x4b274b24, 0x4b2a4b28, 0x4b2e4b2c, 0x4b324b31, 0x4b344b33,
++    0x4c054b3a, 0x4c094c07, 0x4c0d4c0b, 0x4c174c0f, 0x4c1d4c19, 0x4c254c1f, 0x4c284c27, 0x4c2b4c29, 0x4c354c31, 0x4c394c37, 0x4c3b4c3a, 0x4c414c3d,
++    0x4c454c43, 0x4d0a4d04, 0x4d114d0e, 0x4d164d13, 0x4d204d1e, 0x4d264d23, 0x4d294d28, 0x4d2d4d2a, 0x4d3b4d2f, 0x4d434d3f, 0x4d464d44, 0x4d4b4d49,
++    0x4e004d4d, 0x4e064e02, 0x4e124e08, 0x4e184e14, 0x4e254e1a, 0x4e294e27, 0x4e364e2b, 0x4e3c4e38, 0x4e434e3e, 0x4e4a4e48, 0x4e504e4e, 0x4f0c4f04,
++    0x4f134f10, 0x4f1c4f16, 0x4f284f24, 0x4f2e4f2c, 0x4f344f32, 0x4f444f3f, 0x50025000, 0x50085006, 0x50145012, 0x501a5018, 0x50275025, 0x50365029,
++    0x503c5038, 0x5043503e, 0x504a5048, 0x5050504e,
++};
++
++// the two values of each byte of an IQ4_XS block, as snorm8
++constant uint iq4_pairs[128] = {
++    0x81988181, 0x81bf81ad, 0x81dd81cf, 0x81f681ea, 0x810d8101, 0x81268119, 0x81458135, 0x81718159, 0x98989881, 0x98bf98ad, 0x98dd98cf, 0x98f698ea,
++    0x980d9801, 0x98269819, 0x98459835, 0x98719859, 0xad98ad81, 0xadbfadad, 0xadddadcf, 0xadf6adea, 0xad0dad01, 0xad26ad19, 0xad45ad35, 0xad71ad59,
++    0xbf98bf81, 0xbfbfbfad, 0xbfddbfcf, 0xbff6bfea, 0xbf0dbf01, 0xbf26bf19, 0xbf45bf35, 0xbf71bf59, 0xcf98cf81, 0xcfbfcfad, 0xcfddcfcf, 0xcff6cfea,
++    0xcf0dcf01, 0xcf26cf19, 0xcf45cf35, 0xcf71cf59, 0xdd98dd81, 0xddbfddad, 0xddddddcf, 0xddf6ddea, 0xdd0ddd01, 0xdd26dd19, 0xdd45dd35, 0xdd71dd59,
++    0xea98ea81, 0xeabfeaad, 0xeaddeacf, 0xeaf6eaea, 0xea0dea01, 0xea26ea19, 0xea45ea35, 0xea71ea59, 0xf698f681, 0xf6bff6ad, 0xf6ddf6cf, 0xf6f6f6ea,
++    0xf60df601, 0xf626f619, 0xf645f635, 0xf671f659, 0x01980181, 0x01bf01ad, 0x01dd01cf, 0x01f601ea, 0x010d0101, 0x01260119, 0x01450135, 0x01710159,
++    0x0d980d81, 0x0dbf0dad, 0x0ddd0dcf, 0x0df60dea, 0x0d0d0d01, 0x0d260d19, 0x0d450d35, 0x0d710d59, 0x19981981, 0x19bf19ad, 0x19dd19cf, 0x19f619ea,
++    0x190d1901, 0x19261919, 0x19451935, 0x19711959, 0x26982681, 0x26bf26ad, 0x26dd26cf, 0x26f626ea, 0x260d2601, 0x26262619, 0x26452635, 0x26712659,
++    0x35983581, 0x35bf35ad, 0x35dd35cf, 0x35f635ea, 0x350d3501, 0x35263519, 0x35453535, 0x35713559, 0x45984581, 0x45bf45ad, 0x45dd45cf, 0x45f645ea,
++    0x450d4501, 0x45264519, 0x45454535, 0x45714559, 0x59985981, 0x59bf59ad, 0x59dd59cf, 0x59f659ea, 0x590d5901, 0x59265919, 0x59455935, 0x59715959,
++    0x71987181, 0x71bf71ad, 0x71dd71cf, 0x71f671ea, 0x710d7101, 0x71267119, 0x71457135, 0x71717159,
++};
++
++constant bool FC_mul_mv_iq_act [[function_constant(FC_MUL_MV_IQ + 0)]];
++
++enum { IQ2_XXS = 1, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M, IQ4_XS };
++
++// block size, bytes of the weight table and of the code table
++template<short F> struct iq_info;
++template<> struct iq_info<IQ2_XXS> { enum { bs = sizeof(block_iq2_xxs), gt = 5184, kt = 1024 }; };
++template<> struct iq_info<IQ2_XS>  { enum { bs = sizeof(block_iq2_xs),  gt = 5184, kt = 2048 }; };
++template<> struct iq_info<IQ2_S>   { enum { bs = sizeof(block_iq2_s),   gt = 5184, kt = 4096 }; };
++template<> struct iq_info<IQ3_XXS> { enum { bs = sizeof(block_iq3_xxs), gt = 1024, kt = 0    }; };
++template<> struct iq_info<IQ3_S>   { enum { bs = sizeof(block_iq3_s),   gt = 2048, kt = 0    }; };
++template<> struct iq_info<IQ1_S>   { enum { bs = sizeof(block_iq1_s),   gt = 336,  kt = 4096 }; };
++template<> struct iq_info<IQ1_M>   { enum { bs = sizeof(block_iq1_m),   gt = 336,  kt = 4096 }; };
++template<> struct iq_info<IQ4_XS>  { enum { bs = sizeof(block_iq4_xs),  gt = 512,  kt = 0    }; };
++
++template<short F> static constexpr bool iq_ternary() { return F == IQ1_S || F == IQ1_M; }
++
++struct iq_tables {
++    threadgroup const uchar * g; // weights
++    threadgroup const uchar * k; // codes
++    threadgroup const uchar * s; // the 8 sign bits for 7 stored ones
++};
++
++template<short F>
++static inline void iq_copy(threadgroup uchar * dst, constant uint * src, ushort n16, ushort ith, ushort nth) {
++    for (ushort i = ith; i < n16; i += nth) {
++        ((threadgroup uint4 *) dst)[i] = uint4(((constant packed_uint4 *) src)[i]);
++    }
++}
++
++template<short F>
++static inline iq_tables iq_tables_init(threadgroup uchar * shmem, ushort ith, ushort nth) {
++    typedef iq_info<F> I;
++
++    threadgroup uchar * k = shmem + I::gt;
++    threadgroup uchar * s = k + I::kt;
++
++    if (F <= IQ2_S) {
++        iq_copy<F>(shmem, iq_signed, I::gt/16, ith, nth);
++        iq_copy<F>(k, F == IQ2_XXS ? iq2xxs_code : F == IQ2_XS ? iq2xs_code : iq2s_code, I::kt/16, ith, nth);
++    } else if (F <= IQ3_S) {
++        iq_copy<F>(shmem, F == IQ3_XXS ? iq3xxs_grid : iq3s_grid, I::gt/16, ith, nth);
++    } else if (F == IQ4_XS) {
++        iq_copy<F>(shmem, iq4_pairs, I::gt/16, ith, nth);
++    } else {
++        iq_copy<F>(shmem, iq1_trits, I::gt/16, ith, nth);
++        iq_copy<F>(k, iq1_code, I::kt/16, ith, nth);
++    }
++    if (F == IQ2_XXS || F == IQ2_XS || F == IQ3_XXS) {
++        for (ushort i = ith; i < 32; i += nth) {
++            ((threadgroup uchar4 *) s)[i] = uchar4(((constant packed_uchar4 *) ksigns_iq2xs)[i]);
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    return { shmem, k, s };
++}
++
++// the factor that undoes the normalization of the tables
++template<short F> static inline float iq_scale() {
++    return F <= IQ2_S ? 127.0f*0.25f : F == IQ3_XXS ? 255.0f*0.5f : F == IQ3_S ? 255.0f : F == IQ4_XS ? 127.0f : 1.0f;
++}
++
++static inline float4 iq_snorm(threadgroup const uchar * g, ushort i) {
++    return float4(((threadgroup const rgba8snorm<float4> *) g)[i]);
++}
++
++static inline float4 iq3_signed(threadgroup const uchar * g, ushort i, ushort sign) {
++    const float4 v = float4(((threadgroup const rgba8unorm<float4> *) g)[i]);
++    return select(v, -v, (ushort4(sign) & ushort4(1, 2, 4, 8)) != 0);
++}
++
++// the low nibbles of 4 bytes are 4 weights, the high nibbles are the 4 weights 16 positions further
++static inline void iq4_get4(thread float4 & lo, thread float4 & hi, threadgroup const uchar * g, uchar4 q) {
++    threadgroup const rg8snorm<float2> * p = (threadgroup const rg8snorm<float2> *) g;
++    const float2 a = float2(p[q.x]);
++    const float2 b = float2(p[q.y]);
++    const float2 c = float2(p[q.z]);
++    const float2 d = float2(p[q.w]);
++    lo = float4(a.x, b.x, c.x, d.x);
++    hi = float4(a.y, b.y, c.y, d.y);
++}
++
++// the position in src1 of group i of the 4 weights of lane il, in units of 4 floats
++template<short F, short NG>
++static inline short iq_pos(short il, short i) {
++    if (F != IQ4_XS) {
++        return NG*il + i;
++    }
++    constexpr short n = 8/NG; // lanes per 32 weights
++    return 8*(il/n) + (NG/2)*(il%n) + (i < NG/2 ? i : i + 4 - NG/2);
++}
++
++static inline float iq4_xs_scale(device const uchar * p, short ib) {
++    const ushort sl = (p[4 + ib/2] >> (4*(ib & 1))) & 15;
++    const ushort sh = (*(device const ushort *) (p + 2) >> (2*ib)) & 3;
++    return *(device const half *) p*float(short(sl | (sh << 4)) - 32);
++}
++
++static inline float iq1_m_scale(ushort4 sc) {
++    return as_type<half>(ushort((sc.x >> 12) | ((sc.y >> 8) & 0x00f0) | ((sc.z >> 4) & 0x0f00) | (sc.w & 0xf000)));
++}
++
++// NG groups of 4 weights, their scale, and for ternary weights the sign of the shift of each 8 weights
++template<short NG>
++struct iq_weights {
++    float4 g[NG];
++    float  d;
++    float  c[NG/2];
++};
++
++// 8 weights of a grid of 3 magnitudes
++template<short NG>
++static inline void iq2_get8(thread iq_weights<NG> & o, short i, iq_tables t, ushort gi, ushort sign) {
++    const ushort2 c = ((threadgroup const ushort2 *) t.k)[gi];
++    o.g[2*i + 0] = iq_snorm(t.g, c.x | (sign & 15));
++    o.g[2*i + 1] = iq_snorm(t.g, c.y | (sign >> 4));
++}
++
++template<short NG>
++static inline void iq1_get8(thread iq_weights<NG> & o, short i, iq_tables t, ushort gi, bool neg) {
++    const uchar2 c = ((threadgroup const uchar2 *) t.k)[gi];
++    o.g[2*i + 0] = iq_snorm(t.g, c.x);
++    o.g[2*i + 1] = iq_snorm(t.g, c.y);
++    o.c[i] = neg ? -1.0f : 1.0f;
++}
++
++// 16 weights, h is their position in the block, 0 to 15
++template<short F>
++static inline void iq_get(thread iq_weights<4> & o, device const uchar * p, short h, iq_tables t) {
++    const short ib  = h >> 1;
++    const short sub = h & 1;
++
++    if (F == IQ2_XXS) {
++        const ushort2 gi = ushort2(*(device const packed_uchar2 *) (p + 2 + 8*ib + 2*sub));
++        const uint    sg = as_type<uint>(ushort2(*(device const packed_ushort2 *) (p + 6 + 8*ib)));
++        const ushort  s  = ushort(sg >> (14*sub));
++        o.d = *(device const half *) p*(0.5f + float(sg >> 28));
++        iq2_get8(o, 0, t, gi.x, t.s[ s       & 127]);
++        iq2_get8(o, 1, t, gi.y, t.s[(s >> 7) & 127]);
++    } else if (F == IQ2_XS) {
++        const ushort2 q  = ushort2(*(device const packed_ushort2 *) (p + 2 + 4*h));
++        const ushort  sc = (p[66 + ib] >> (4*sub)) & 15;
++        o.d = *(device const half *) p*(0.5f + float(sc));
++        iq2_get8(o, 0, t, q.x & 511, t.s[q.x >> 9]);
++        iq2_get8(o, 1, t, q.y & 511, t.s[q.y >> 9]);
++    } else if (F == IQ2_S) {
++        const ushort2 q  = ushort2(*(device const packed_uchar2 *) (p +  2 + 2*h));
++        const ushort2 s  = ushort2(*(device const packed_uchar2 *) (p + 34 + 2*h));
++        const ushort  qh =  p[66 + ib] >> (4*sub);
++        const ushort  sc = (p[74 + ib] >> (4*sub)) & 15;
++        o.d = *(device const half *) p*(0.5f + float(sc));
++        iq2_get8(o, 0, t, q.x | ((qh << 8) & 0x300), s.x);
++        iq2_get8(o, 1, t, q.y | ((qh << 6) & 0x300), s.y);
++    } else if (F == IQ3_XXS) {
++        const ushort4 g  = ushort4(uchar4(*(device const packed_uchar4 *) (p + 2 + 4*h)));
++        const uint    sg = as_type<uint>(ushort2(*(device const packed_ushort2 *) (p + 66 + 4*ib)));
++        const ushort  s  = ushort(sg >> (14*sub));
++        const ushort  s0 = t.s[s & 127];
++        const ushort  s1 = t.s[(s >> 7) & 127];
++        o.d = *(device const half *) p*(0.5f + float(sg >> 28));
++        o.g[0] = iq3_signed(t.g, g.x, s0 & 15);
++        o.g[1] = iq3_signed(t.g, g.y, s0 >> 4);
++        o.g[2] = iq3_signed(t.g, g.z, s1 & 15);
++        o.g[3] = iq3_signed(t.g, g.w, s1 >> 4);
++    } else if (F == IQ3_S) {
++        const ushort4 q  = ushort4(uchar4(*(device const packed_uchar4 *) (p + 2 + 4*h)));
++        const ushort2 s  = ushort2(*(device const packed_uchar2 *) (p + 74 + 2*h));
++        const ushort  qh = p[66 + ib] >> (4*sub);
++        const ushort  sc = (p[106 + ib/2] >> (4*(ib & 1))) & 15;
++        const ushort4 g  = q | ((ushort4(qh) << ushort4(8, 7, 6, 5)) & 256);
++        o.d = *(device const half *) p*float(1 + 2*sc);
++        o.g[0] = iq3_signed(t.g, g.x, s.x & 15);
++        o.g[1] = iq3_signed(t.g, g.y, s.x >> 4);
++        o.g[2] = iq3_signed(t.g, g.z, s.y & 15);
++        o.g[3] = iq3_signed(t.g, g.w, s.y >> 4);
++    } else if (F == IQ1_S) {
++        const ushort2 q  = ushort2(*(device const packed_uchar2 *) (p + 2 + 2*h));
++        const ushort  qh = *(device const ushort *) (p + 34 + 2*ib);
++        const ushort  hs = qh >> (6*sub);
++        o.d = *(device const half *) p*float(2*((qh >> 12) & 7) + 1);
++        iq1_get8(o, 0, t, q.x | ((hs << 8) & 0x700), qh & 0x8000);
++        iq1_get8(o, 1, t, q.y | ((hs << 5) & 0x700), qh & 0x8000);
++    } else if (F == IQ4_XS) {
++        o.d = iq4_xs_scale(p, ib);
++        iq4_get4(o.g[0], o.g[2], t.g, *(device const packed_uchar4 *) (p +  8 + 8*h));
++        iq4_get4(o.g[1], o.g[3], t.g, *(device const packed_uchar4 *) (p + 12 + 8*h));
++    } else {
++        const ushort2 q  = ushort2(*(device const packed_uchar2 *) (p + 2*h));
++        const ushort  qh = p[32 + h];
++        const ushort4 sc = ushort4(*(device const packed_ushort4 *) (p + 48));
++        const ushort  z  = (sc[h >> 2] >> (3*(h & 3))) & 7;
++        o.d = iq1_m_scale(sc)*float(2*z + 1);
++        iq1_get8(o, 0, t, q.x | ((qh << 8) & 0x700), qh & 0x08);
++        iq1_get8(o, 1, t, q.y | ((qh << 4) & 0x700), qh & 0x80);
++    }
++}
++
++// 8 weights, u is their position in the block, 0 to 31
++template<short F>
++static inline void iq_get(thread iq_weights<2> & o, device const uchar * p, short u, iq_tables t) {
++    const short ib = u >> 2;
++    const short l  = u & 3;
++
++    if (F == IQ2_XXS) {
++        const uint sg = as_type<uint>(ushort2(*(device const packed_ushort2 *) (p + 6 + 8*ib)));
++        o.d = *(device const half *) p*(0.5f + float(sg >> 28));
++        iq2_get8(o, 0, t, p[2 + 8*ib + l], t.s[(sg >> (7*l)) & 127]);
++    } else if (F == IQ2_XS) {
++        const ushort q  = *(device const ushort *) (p + 2 + 2*u);
++        const ushort sc = (p[66 + ib] >> (4*(l >> 1))) & 15;
++        o.d = *(device const half *) p*(0.5f + float(sc));
++        iq2_get8(o, 0, t, q & 511, t.s[q >> 9]);
++    } else if (F == IQ2_S) {
++        const ushort qh = ushort(p[66 + ib]) << (8 - 2*l);
++        const ushort sc = (p[74 + ib] >> (4*(l >> 1))) & 15;
++        o.d = *(device const half *) p*(0.5f + float(sc));
++        iq2_get8(o, 0, t, p[2 + u] | (qh & 0x300), p[34 + u]);
++    } else if (F == IQ3_XXS) {
++        const ushort2 g  = ushort2(*(device const packed_uchar2 *) (p + 2 + 2*u));
++        const uint    sg = as_type<uint>(ushort2(*(device const packed_ushort2 *) (p + 66 + 4*ib)));
++        const ushort  s  = t.s[(sg >> (7*l)) & 127];
++        o.d = *(device const half *) p*(0.5f + float(sg >> 28));
++        o.g[0] = iq3_signed(t.g, g.x, s & 15);
++        o.g[1] = iq3_signed(t.g, g.y, s >> 4);
++    } else if (F == IQ3_S) {
++        const ushort2 q  = ushort2(*(device const packed_uchar2 *) (p + 2 + 2*u));
++        const ushort  s  = p[74 + u];
++        const ushort  qh = ushort(p[66 + ib]) >> (2*l);
++        const ushort  sc = (p[106 + ib/2] >> (4*(ib & 1))) & 15;
++        const ushort2 g  = q | ((ushort2(qh) << ushort2(8, 7)) & 256);
++        o.d = *(device const half *) p*float(1 + 2*sc);
++        o.g[0] = iq3_signed(t.g, g.x, s & 15);
++        o.g[1] = iq3_signed(t.g, g.y, s >> 4);
++    } else if (F == IQ1_S) {
++        const ushort qh = *(device const ushort *) (p + 34 + 2*ib);
++        o.d = *(device const half *) p*float(2*((qh >> 12) & 7) + 1);
++        iq1_get8(o, 0, t, p[2 + u] | (((qh >> (3*l)) & 7) << 8), qh & 0x8000);
++    } else if (F == IQ4_XS) {
++        o.d = iq4_xs_scale(p, ib);
++        iq4_get4(o.g[0], o.g[1], t.g, *(device const packed_uchar4 *) (p + 8 + 4*u));
++    } else {
++        const ushort  qh = p[32 + (u >> 1)] >> (4*(u & 1));
++        const ushort4 sc = ushort4(*(device const packed_ushort4 *) (p + 48));
++        const ushort  z  = (sc[u >> 3] >> (3*((u >> 1) & 3))) & 7;
++        o.d = iq1_m_scale(sc)*float(2*z + 1);
++        iq1_get8(o, 0, t, p[u] | ((qh & 7) << 8), qh & 8);
++    }
++}
++
++// F: format, NT: rows of src1, NG: groups of 4 weights per lane, 4 or 2
++template<short F, short NT, short NG>
++static inline void mul_mv_iq_impl(
++        constant ggml_metal_kargs_mul_mv_iq & args,
++        device const uchar * src0,
++        device const uchar * src1,
++        device       float * dst,
++        threadgroup  uchar * shmem,
++        int    itg,
++        ushort tiisg,
++        ushort sgitg) {
++    constexpr short NR = N_R0_IQ_FAST;  // rows of src0 per lane
++    constexpr short NI = NG/2;          // interleaved rows of src0 in a simdgroup
++    constexpr short NL = 32/NI;         // lanes per row
++
++    const iq_tables t = iq_tables_init<F>(shmem, 32*sgitg + tiisg, 32*N_SG_IQ_FAST);
++
++    const short il = tiisg % NL;
++    const short ir = tiisg / NL;
++
++    const int row0 = (itg*N_SG_IQ_FAST + sgitg)*(NI*NR) + ir;
++
++    device const uchar * x = src0 + row0*args.nb01;
++    device const uchar * y = src1;
++
++    float sum[NR][NT] = { { 0.0f } };
++
++    for (int ib = 0; ib < args.ne00/QK_K; ++ib) {
++        float4 yl[NT][NG];
++        float  sy[NT][NG/2];
++
++        FOR_UNROLL (short j = 0; j < NT; ++j) {
++            FOR_UNROLL (short i = 0; i < NG; ++i) {
++                yl[j][i] = ((device const float4 *) (y + j*args.nb11))[iq_pos<F, NG>(il, i)];
++            }
++            if (iq_ternary<F>()) {
++                FOR_UNROLL (short i = 0; i < NG/2; ++i) {
++                    // IQ1S_DELTA and IQ1M_DELTA are the same
++                    sy[j][i] = IQ1S_DELTA*(dot(yl[j][2*i], float4(1.0f)) + dot(yl[j][2*i + 1], float4(1.0f)));
++                }
++            }
++        }
++
++        device const uchar * p = x;
++
++        FOR_UNROLL (short r = 0; r < NR; ++r) {
++            iq_weights<NG> w;
++            iq_get<F>(w, p, il, t);
++
++            FOR_UNROLL (short j = 0; j < NT; ++j) {
++                float s = 0.0f;
++                FOR_UNROLL (short i = 0; i < NG; ++i) {
++                    s += dot(yl[j][i], w.g[i]);
++                }
++                if (iq_ternary<F>()) {
++                    FOR_UNROLL (short i = 0; i < NG/2; ++i) {
++                        s += sy[j][i]*w.c[i];
++                    }
++                }
++                sum[r][j] += s*w.d;
++            }
++
++            p += NI*args.nb01;
++        }
++
++        x += iq_info<F>::bs;
++        y += QK_K*sizeof(float);
++    }
++
++    FOR_UNROLL (short j = 0; j < NT; ++j) {
++        FOR_UNROLL (short r = 0; r < NR; ++r) {
++            float s = sum[r][j];
++            if (NI == 1) {
++                s = simd_sum(s);
++            } else {
++                s += simd_shuffle_xor(s, 1);
++                s += simd_shuffle_xor(s, 2);
++                s += simd_shuffle_xor(s, 4);
++                s += simd_shuffle_xor(s, 8);
++            }
++            if (il == 0) {
++                s *= iq_scale<F>();
++                if (FC_mul_mv_iq_act) {
++                    // SCALE, TANH, SCALE, RELU and SQR of the unary kernels
++                    s = args.act1*precise::tanh(args.act0*s);
++                    s = fmax(0.0f, s);
++                    s = s*s;
++                }
++                dst[(int64_t) j*args.ne0 + row0 + NI*r] = s;
++            }
++        }
++    }
++}
++
++template<short F, short NT, short NG>
++kernel void kernel_mul_mv_iq(
++        constant ggml_metal_kargs_mul_mv_iq & args,
++        device const uchar * src0,
++        device const uchar * src1,
++        device       float * dst,
++        threadgroup  uchar * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    mul_mv_iq_impl<F, NT, NG>(args, src0, src1, dst, shmem, tgpig.x, tiisg, sgitg);
++}
++
++template<short F>
++kernel void kernel_mul_mv_id_iq(
++        constant ggml_metal_kargs_mul_mv_iq & args,
++        device const uchar * src0,
++        device const uchar * src1,
++        device       float * dst,
++        device const uchar * ids,
++        threadgroup  uchar * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    const int it = tgpig.z/args.nei0;
++    const int ie = tgpig.z%args.nei0;
++
++    const int32_t id = ((device const int32_t *) (ids + it*args.nbi1))[ie];
++
++    device float * d = dst + (int64_t) tgpig.z*args.ne0;
++
++    // no expert: the output is zero
++    if (id == -1) {
++        const int n  = N_R0_IQ_FAST*2*N_SG_IQ_FAST;
++        for (int i = 32*sgitg + tiisg; i < n; i += 32*N_SG_IQ_FAST) {
++            d[tgpig.x*n + i] = 0.0f;
++        }
++        return;
++    }
++
++    mul_mv_iq_impl<F, 1, 4>(args, src0 + id*args.nb02, src1 + (ie%args.ne11)*args.nb11 + it*args.nb12, d, shmem, tgpig.x, tiisg, sgitg);
++}
++
++typedef decltype(kernel_mul_mv_iq<IQ2_XXS, 1, 4>) mul_mv_iq_t;
++typedef decltype(kernel_mul_mv_id_iq<IQ2_XXS>)    mul_mv_id_iq_t;
++
++#define INST(name, F) \
++    template [[host_name("kernel_mul_mv_iq_"    #name "_1")]] kernel mul_mv_iq_t    kernel_mul_mv_iq<F, 1, 4>; \
++    template [[host_name("kernel_mul_mv_iq_"    #name "_2")]] kernel mul_mv_iq_t    kernel_mul_mv_iq<F, 2, 2>; \
++    template [[host_name("kernel_mul_mv_iq_"    #name "_3")]] kernel mul_mv_iq_t    kernel_mul_mv_iq<F, 3, 2>; \
++    template [[host_name("kernel_mul_mv_iq_"    #name "_4")]] kernel mul_mv_iq_t    kernel_mul_mv_iq<F, 4, 2>; \
++    template [[host_name("kernel_mul_mv_id_iq_" #name)]]      kernel mul_mv_id_iq_t kernel_mul_mv_id_iq<F>;
++
++INST(iq2_xxs, IQ2_XXS)
++INST(iq2_xs,  IQ2_XS)
++INST(iq2_s,   IQ2_S)
++INST(iq3_xxs, IQ3_XXS)
++INST(iq3_s,   IQ3_S)
++INST(iq1_s,   IQ1_S)
++INST(iq1_m,   IQ1_M)
++INST(iq4_xs,  IQ4_XS)
+diff --git a/ggml/src/ggml-metal/kernels/norm.metal b/ggml/src/ggml-metal/kernels/norm.metal
+index 8f525b8..d0432c5 100644
+--- a/ggml/src/ggml-metal/kernels/norm.metal
++++ b/ggml/src/ggml-metal/kernels/norm.metal
+@@ -443,3 +443,51 @@ kernel void kernel_group_norm_f32(
+         }
+     }
+ }
++
++// local addition: hyper-connections of 3 interleaved streams, GGML_METAL_HC_FUSE=1
++
++// MUL_MAT + RMS_NORM + MUL: the weighted sum of the streams, normalized and scaled. one threadgroup of ne0/4 threads per token
++kernel void kernel_hc_read_f32(
++        constant ggml_metal_kargs_hc & args,
++        device const float * w,
++        device const packed_float3 * streams,
++        device const float4 * scale,
++        device       float4 * dst,
++        threadgroup  float  * shmem [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 tpitg[[thread_position_in_threadgroup]],
++        ushort  sgitg[[simdgroup_index_in_threadgroup]],
++        ushort  tiisg[[thread_index_in_simdgroup]]) {
++    if (sgitg == 0) {
++        shmem[tiisg] = 0.0f;
++    }
++
++    device const packed_float3 * s = streams + tgpig.x*args.ne0 + 4*tpitg.x;
++
++    const float3 w3 = float3(w[0], w[1], w[2]);
++    const float4 x  = float4(dot(float3(s[0]), w3), dot(float3(s[1]), w3), dot(float3(s[2]), w3), dot(float3(s[3]), w3));
++
++    float sumf = simd_sum(dot(x, x));
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (tiisg == 0) {
++        shmem[sgitg] = sumf;
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    sumf = simd_sum(shmem[tiisg]);
++
++    dst[tgpig.x*(args.ne0/4) + tpitg.x] = (x*(1.0f/sqrt(sumf/args.ne0 + args.eps)))*scale[tpitg.x];
++}
++
++// MUL_MAT + ADD: streams + w * update, one thread per element of the update
++kernel void kernel_hc_write_f32(
++        device const float * w,
++        device const float * update,
++        device const packed_float3 * streams,
++        device       packed_float3 * dst,
++        uint tpig[[thread_position_in_grid]]) {
++    dst[tpig] = packed_float3(float3(streams[tpig]) + float3(w[0], w[1], w[2])*update[tpig]);
++}
+diff --git a/ggml/src/ggml-metal/kernels/ssm.metal b/ggml/src/ggml-metal/kernels/ssm.metal
+index c9db898..8fe55f1 100644
+--- a/ggml/src/ggml-metal/kernels/ssm.metal
++++ b/ggml/src/ggml-metal/kernels/ssm.metal
+@@ -66,6 +66,37 @@ kernel void kernel_ssm_conv_f32_f32_4(
+     x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
+ }
+ 
++// local addition: GGML_METAL_SSM_CONV_ROWS=1, for a few tokens. threadgroups of one lane per row, the kernels above run
++// one or two threads per threadgroup
++kernel void kernel_ssm_conv_f32_f32_rows_4(
++        constant ggml_metal_kargs_ssm_conv & args,
++        device const  void * src0,
++        device const  void * src1,
++        device       float * dst,
++        uint3 tpig[[thread_position_in_grid]]) {
++    const int64_t ir = tpig.x;
++    const int64_t i2 = tpig.y;
++    const int64_t i3 = tpig.z;
++
++    if (ir >= args.ne01) {
++        return;
++    }
++
++    const int64_t nc = FC_ssm_conv_nc;
++
++    device const packed_float4 * s = (device const packed_float4 *) ((device const char *) src0 + ir*args.nb01 + i2*args.nb00 + i3*args.nb02);
++    device const packed_float4 * c = (device const packed_float4 *) ((device const char *) src1 + ir*args.nb11);
++    device       float         * x = (device       float         *) ((device       char *) dst  + ir*args.nb0  + i2*args.nb1  + i3*args.nb2);
++
++    float sumf = 0.0f;
++
++    FOR_UNROLL (int64_t i0 = 0; i0 < nc/4; ++i0) {
++        sumf += dot(float4(s[i0]), float4(c[i0]));
++    }
++
++    x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
++}
++
+ constant short FC_ssm_conv_bs   [[function_constant(FC_SSM_CONV + 0)]];
+ 
+ // Batched version: each threadgroup processes multiple tokens for better efficiency
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
 index 0cab799..511f291 100644
 --- a/src/llama-context.cpp
@@ -1898,7 +3726,7 @@ index 2b7cb6b..6691f14 100644
  
          std::vector<ggml_backend_buffer_ptr> bufs;
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 70dc349..24e03e2 100644
+index 70dc349..38cb4ac 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -20,7 +20,9 @@
@@ -2172,7 +4000,52 @@ index 70dc349..24e03e2 100644
          const auto it = stages.find(backend);
          if (!ok || it == stages.end()) {
              for (const range & r : ranges) {
-@@ -1176,6 +1370,7 @@ struct llama_moe_cache::impl {
+@@ -1081,17 +1275,15 @@ struct moe_cache_pins {
+ }
+ 
+ struct llama_moe_cache::impl {
+-    // the group that a device caches in its compute buffer
++    // of a group: if its device caches it in the compute buffer
+     struct borrowed {
+-        int32_t ig = -1; // -1 if none
++        bool on = false;
+ 
+         // where the banks were when last filled, no buffer if they must be filled again
+         ggml_backend_buffer_t buf      = nullptr;
+         const void *          data     = nullptr;
+         size_t                buf_size = 0;
+-
+-        // size of the experts that the banks hold, without allocations: of those that a load would hold (see borrow)
+-        size_t n_bytes = 0;
++        int64_t               n_fill   = 0; // times the banks were filled
+     };
+ 
+     // a GPU with its own budget and banks, it caches the layers assigned to it
+@@ -1106,11 +1298,13 @@ struct llama_moe_cache::impl {
+         ggml_context_ptr ctx;
+         ggml_backend_buffer_ptr buf;
+         size_t buf_size = 0;
++        size_t budget = 0;            // of the banks in buf
++        ggml_context_ptr ctx_reserve; // banks that only the reserved graphs name, see lend_create
+ 
+         size_t host_buf_size = 0; // host tier of its groups
+         size_t host_pageable = 0; // of which not pinned
+-        borrowed borrow;
+-        int64_t  n_fill = 0; // times the borrowed banks were filled
++        // size of the experts in the compute buffer, without allocations: of those that a load would hold (see borrow)
++        size_t   borrow_bytes = 0;
+     };
+ 
+     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
+@@ -1134,6 +1328,7 @@ struct llama_moe_cache::impl {
+         int32_t n_slots = 0;
+         int32_t n_host_slots = 0;
+         int32_t host_ig = -1; // a borrowed group: its source, whose host tier it shares (see host_tier)
++        borrowed borrow;
+         moe_cache_lru lru;
+         bool host = true; // all of its experts are in host memory, else they are read with ggml_backend_tensor_get
+         moe_cache_lru host_lru;
+@@ -1176,6 +1371,7 @@ struct llama_moe_cache::impl {
          std::vector<int32_t> cpu_experts;   // experts set in cpu_map
          uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
          int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
@@ -2180,7 +4053,7 @@ index 70dc349..24e03e2 100644
          std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
          std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
          std::vector<int32_t> host_slot_map;
-@@ -1204,7 +1399,10 @@ struct llama_moe_cache::impl {
+@@ -1204,7 +1400,10 @@ struct llama_moe_cache::impl {
          size_t bytes            = 0;
      };
  
@@ -2192,7 +4065,31 @@ index 70dc349..24e03e2 100644
  
      // tokens per ubatch that look up and fill the cache within the graph (see build_lookup)
      static constexpr int64_t max_in_graph = 8;
-@@ -1357,7 +1555,7 @@ struct llama_moe_cache::impl {
+@@ -1298,12 +1497,12 @@ struct llama_moe_cache::impl {
+ 
+     // the banks of the borrowed groups in a graph, see build_borrow
+     struct borrow_input : public llm_graph_input_i {
+-        struct device_banks {
++        struct group_banks {
+             std::vector<ggml_tensor *> banks; // empty if the graph does not keep them
+             std::vector<llama_moe_cache_scales> scale_banks;
+         };
+ 
+-        borrow_input(impl * cache) : cache(cache), devs(cache->devices.size()) {}
++        borrow_input(impl * cache) : cache(cache), groups(cache->groups.size()) {}
+ 
+         // before the inputs of the lookups (see input), so that they upload the state of the banks filled again
+         void set_input(const llama_ubatch * ubatch) override {
+@@ -1318,7 +1517,7 @@ struct llama_moe_cache::impl {
+         }
+ 
+         impl * cache;
+-        std::vector<device_banks> devs;
++        std::vector<group_banks> groups;
+     };
+ 
+     bool warmup_done = false; // set once, so re-reserves do not refill the cache
+@@ -1357,7 +1556,7 @@ struct llama_moe_cache::impl {
  
          // the largest ubatch that no device offloads from the host experts
          borrow_n_tokens = (uint32_t) max_batch;
@@ -2201,7 +4098,62 @@ index 70dc349..24e03e2 100644
              borrow_n_tokens--;
          }
  
-@@ -2815,6 +3013,110 @@ struct llama_moe_cache::impl {
+@@ -1529,6 +1728,10 @@ struct llama_moe_cache::impl {
+         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
+         bool in_graph = trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
+ 
++        for (device & d : devices) {
++            d.budget = (size_t) (size*(d.split/split_sum));
++        }
++
+         std::vector<size_t> n_tensors(devices.size(), 0);
+         size_t n_tensors_host = 0;
+         for (group & g : groups) {
+@@ -2505,7 +2708,7 @@ struct llama_moe_cache::impl {
+         const group & grp = groups[ig];
+         const int64_t n_tokens = g.ubatch.n_tokens;
+         return grp.dev.ok && g.cparams.cb_eval == nullptr && n_tokens >= 1 && n_tokens <= max_in_graph &&
+-            std::min<int64_t>(n_tokens*n_expert_used, grp.lru.n_expert) <= grp.n_slots && (!is_borrowed(ig) || build_has_banks(grp.id)) &&
++            std::min<int64_t>(n_tokens*n_expert_used, grp.lru.n_expert) <= grp.n_slots && (!is_borrowed(ig) || build_has_banks(ig)) &&
+             (grp.dev.carry == nullptr || host_threads_spare(g.cparams, n_tokens));
+     }
+ 
+@@ -2561,12 +2764,12 @@ struct llama_moe_cache::impl {
+ 
+     // group ig is cached in the compute buffer of its device
+     bool is_borrowed(int32_t ig) const {
+-        return ig >= 0 && devices[groups[ig].id].borrow.ig == ig;
++        return ig >= 0 && groups[ig].borrow.on;
+     }
+ 
+-    // the graph being built keeps the banks of the group borrowed by device id
+-    bool build_has_banks(int32_t id) const {
+-        return borrow_build != nullptr && !borrow_build->devs[id].banks.empty();
++    // the graph being built keeps the banks of the borrowed group ig
++    bool build_has_banks(int32_t ig) const {
++        return borrow_build != nullptr && !borrow_build->groups[ig].banks.empty();
+     }
+ 
+     void set_binding(const ggml_tensor * w, const binding & b) {
+@@ -2609,7 +2812,7 @@ struct llama_moe_cache::impl {
+     ggml_tensor * get_experts(const binding & b) const {
+         const int32_t ig = layers[b.il].ig;
+         if (is_borrowed(ig)) {
+-            return build_has_banks(groups[ig].id) ? borrow_build->devs[groups[ig].id].banks[b.ip] : nullptr;
++            return build_has_banks(ig) ? borrow_build->groups[ig].banks[b.ip] : nullptr;
+         }
+         return b.cached;
+     }
+@@ -2622,7 +2825,7 @@ struct llama_moe_cache::impl {
+         const binding & b = *pb;
+         const int32_t ig = layers[b.il].ig;
+         if (is_borrowed(ig) && groups[ig].scale_rows[b.ip][kind] > 0) {
+-            return build_has_banks(groups[ig].id) ? borrow_build->devs[groups[ig].id].scale_banks[b.ip][kind] : nullptr;
++            return build_has_banks(ig) ? borrow_build->groups[ig].scale_banks[b.ip][kind] : nullptr;
+         }
+         return b.scales[kind];
+     }
+@@ -2815,6 +3018,110 @@ struct llama_moe_cache::impl {
          return n;
      }
  
@@ -2312,7 +4264,16 @@ index 70dc349..24e03e2 100644
      bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
          const auto it = layer_of.find(src);
          if (it == layer_of.end()) {
-@@ -2862,8 +3164,25 @@ struct llama_moe_cache::impl {
+@@ -2827,7 +3134,7 @@ struct llama_moe_cache::impl {
+         group & g = groups[l.ig];
+ 
+         GGML_ASSERT(backend == devices[g.id].backend);
+-        GGML_ASSERT(!is_borrowed(l.ig) || devices[g.id].borrow.buf != nullptr);
++        GGML_ASSERT(!is_borrowed(l.ig) || g.borrow.buf != nullptr);
+ 
+         // no layer of the group is looked up on the device in this graph (see lookup_in_graph), and the host has the state of the cache (see input)
+         GGML_ASSERT(!g.dev.dev_newer);
+@@ -2862,8 +3169,25 @@ struct llama_moe_cache::impl {
          const int64_t n_tokens = ggml_nelements(sel)/n_used;
  
          ids.resize(ggml_nelements(sel));
@@ -2340,7 +4301,7 @@ index 70dc349..24e03e2 100644
  
          if (trace != nullptr) {
              write_trace(il, n_used);
-@@ -2937,10 +3256,14 @@ struct llama_moe_cache::impl {
+@@ -2937,10 +3261,14 @@ struct llama_moe_cache::impl {
              });
          }
  
@@ -2356,7 +4317,7 @@ index 70dc349..24e03e2 100644
  
          stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
          st.hits   += n_hit;
-@@ -2949,11 +3272,151 @@ struct llama_moe_cache::impl {
+@@ -2949,11 +3277,151 @@ struct llama_moe_cache::impl {
          st.bytes  += bytes;
  
          // the next copy synchronizes the backend before it changes the slot map again
@@ -2446,7 +4407,7 @@ index 70dc349..24e03e2 100644
 +        const int32_t il_next = layers[il].next_il;
 +        const layer & ln = layers[il_next];
 +        // the banks of a borrowed group exist only in the graphs of ubatches up to borrow_n_tokens: in a larger one they are overwritten or freed
-+        if (is_borrowed(ln.ig) && (pred->ne[1] > (int64_t) borrow_n_tokens || devices[groups[ln.ig].id].borrow.buf == nullptr)) {
++        if (is_borrowed(ln.ig) && (pred->ne[1] > (int64_t) borrow_n_tokens || groups[ln.ig].borrow.buf == nullptr)) {
 +            return;
 +        }
 +        if (ln.ig < 0 || groups[ln.ig].id != groups[layers[il].ig].id || ln.experts.empty()) {
@@ -2509,7 +4470,7 @@ index 70dc349..24e03e2 100644
      // experts not in host memory are read into a staging buffer, the upload is synchronous so that the buffer can be reused
      // in chunks, so that the buffer stays small (on wasm32 the heap does not shrink)
      void read_upload(const ggml_tensor * w, size_t w_offs, ggml_tensor * dst, size_t offs, size_t size) {
-@@ -2974,7 +3437,7 @@ struct llama_moe_cache::impl {
+@@ -2974,7 +3442,7 @@ struct llama_moe_cache::impl {
              if (std::none_of(groups.begin(), groups.end(), [&](const group & g) { return g.id == (int32_t) id && g.host && g.n_slots > 0; })) {
                  continue;
              }
@@ -2518,7 +4479,252 @@ index 70dc349..24e03e2 100644
                  LLAMA_LOG_INFO("%s: %s: the MoE cache does not use the compute buffer: it has a size limit\n", __func__, ggml_backend_buft_name(devices[id].buft));
                  continue;
              }
-@@ -3150,6 +3613,10 @@ struct llama_moe_cache::impl {
+@@ -3017,6 +3485,198 @@ struct llama_moe_cache::impl {
+         reset_layers(g, g.layers);
+     }
+ 
++    const bool lend_groups = getenv("LLAMA_MOE_CACHE_LEND_GROUPS") && atoi(getenv("LLAMA_MOE_CACHE_LEND_GROUPS"));
++
++    // local addition: LLAMA_MOE_CACHE_LEND_GROUPS=1 lends the compute buffer to whole groups, for models whose layers have many expert formats
++    // the groups are divided between size bytes of the compute buffer and the budget of the dedicated banks so that all of them cache about the same share
++    // of their experts, then the dedicated banks are allocated again for the groups that stay there. returns false if the groups cannot be divided like this
++    bool lend_create(int32_t id, size_t size, bool plan_only) {
++        device & d = devices[id];
++        const char * name = ggml_backend_buft_name(d.buft);
++        const size_t alignment = ggml_backend_buft_get_alignment(d.buft);
++
++        struct item {
++            int32_t ig;
++            size_t  bytes;      // of all its experts
++            int32_t max_slots;
++            bool    can_lend;
++            bool    lent;
++            int32_t n_slots;
++        };
++        std::vector<item> items;
++        for (size_t ig = 0; ig < groups.size(); ++ig) {
++            const group & g = groups[ig];
++            if (g.id != id || g.n_slots == 0) {
++                continue;
++            }
++            // not needed so far with these: scales, zero slots, a host tier, lookups within the graph and layers that share their experts
++            const bool scales = g.n_scalar > 0 || std::any_of(g.scale_rows.begin(), g.scale_rows.end(), [](const auto & rows) { return rows[0] > 0 || rows[1] > 0; });
++            const bool shared = std::any_of(layers.begin(), layers.end(), [&](const layer & l) { return l.ig == (int32_t) ig && l.phys_il != (int32_t) (&l - layers.data()); });
++            if (scales || shared || n_zero > 0 || g.n_host_slots > 0 || g.dev.ok) {
++                return false;
++            }
++            GGML_ASSERT(g.lru.n_filled == 0);
++            // the main graph does not use the nextn layers, and experts outside host memory need the dedicated banks for every ubatch
++            const bool main = std::all_of(g.layers.begin(), g.layers.end(), [&](int32_t il) { return il < n_layer_main; });
++            const int32_t n_expert = (int32_t) g.ref[0]->ne[2];
++            items.push_back({ (int32_t) ig, g.host_bytes, (int32_t) g.layers.size()*n_expert, main && g.host, false, 0 });
++        }
++
++        auto bank_bytes = [&](const item & it, int32_t n_slots) {
++            size_t res = 0;
++            for (const ggml_tensor * t : groups[it.ig].ref) {
++                res += GGML_PAD(t->nb[2]*(n_slots + 1), alignment); // one more, as in alloc_size
++            }
++            return res;
++        };
++
++        // the same share for all the items on one side, but at least the slots that the ubatches with banks can select:
++        // with fewer, get_slot_map sends these ubatches to the host experts. returns the share, or minus the MiB that the budget lacks
++        auto divide = [&](bool lent, size_t budget) {
++            double lo = 0.0;
++            double hi = 1.0;
++            size_t sum = 0;
++            auto fits = [&](double share) {
++                sum = 0;
++                for (item & it : items) {
++                    if (it.lent == lent) {
++                        const int32_t n_expert = (int32_t) groups[it.ig].ref[0]->ne[2];
++                        const int32_t n_min    = std::max<int32_t>(n_expert_used, std::min<int32_t>(borrow_n_tokens*n_expert_used, n_expert));
++                        it.n_slots = std::clamp((int32_t) (share*it.max_slots), n_min, it.max_slots);
++                        sum += bank_bytes(it, it.n_slots);
++                    }
++                }
++                return sum <= budget;
++            };
++            if (!fits(lo)) {
++                return -((double) (sum - budget)/1024.0/1024.0);
++            }
++            for (int i = 0; i < 30; ++i) {
++                const double mid = 0.5*(lo + hi);
++                (fits(mid) ? lo : hi) = mid;
++            }
++            fits(lo);
++            return lo;
++        };
++
++        // the sums of experts that some choice of groups gives, in MiB, with the last group of the choice
++        size_t total = 0;
++        for (const item & it : items) {
++            total += it.bytes;
++        }
++        const size_t unit = 1024*1024;
++        std::vector<int32_t> last(total/unit + items.size() + 1, -1);
++        for (size_t i = 0; i < items.size(); ++i) {
++            const size_t n = items[i].bytes/unit;
++            for (size_t sum = last.size(); items[i].can_lend && sum-- > n; ) {
++                if (last[sum] < 0 && (sum == n || last[sum - n] >= 0)) {
++                    last[sum] = (int32_t) i;
++                }
++            }
++        }
++        const double want = (double) total/unit*size/std::max<size_t>(1, size + d.budget);
++        size_t best = 0;
++        for (size_t sum = 1; sum < last.size(); ++sum) {
++            if (last[sum] >= 0 && (best == 0 || std::abs((double) sum - want) < std::abs((double) best - want))) {
++                best = sum;
++            }
++        }
++        for (size_t sum = best; sum > 0; sum -= items[last[sum]].bytes/unit) {
++            items[last[sum]].lent = true;
++        }
++
++        // the sums ignore the least slots, so change the side of one group or of two as long as the smaller share grows
++        auto score = [&]() { return std::min(divide(true, size), divide(false, d.budget)); };
++        auto flip  = [&](size_t i, size_t j) {
++            items[i].lent = !items[i].lent;
++            if (j != i) {
++                items[j].lent = !items[j].lent;
++            }
++        };
++        for (double cur = score(); ; ) {
++            size_t bi = 0;
++            size_t bj = 0;
++            double top = cur;
++            for (size_t i = 0; i < items.size(); ++i) {
++                for (size_t j = i; j < items.size(); ++j) { // j == i: only this group
++                    if (!items[i].can_lend || !items[j].can_lend || (i != j && items[i].lent == items[j].lent)) {
++                        continue;
++                    }
++                    flip(i, j);
++                    const double x = score();
++                    flip(i, j);
++                    if (x > top + 1e-6) {
++                        top = x;
++                        bi  = i;
++                        bj  = j;
++                    }
++                }
++            }
++            if (top <= cur) {
++                break;
++            }
++            flip(bi, bj);
++            cur = top;
++        }
++
++        const double share_lent = divide(true,  size);
++        const double share_ded  = divide(false, d.budget);
++        const size_t n_lent = std::count_if(items.begin(), items.end(), [](const item & it) { return it.lent; });
++        if (n_lent == 0 || n_lent == items.size() || share_lent < 0.0 || share_ded < 0.0 || std::max(share_lent, share_ded) > 2.0*std::min(share_lent, share_ded)) {
++            LLAMA_LOG_INFO("%s: %s: %zu groups cannot share %.2f MiB of the compute buffer and %.2f MiB of banks evenly\n", __func__, name,
++                items.size(), size/1024.0/1024.0, d.budget/1024.0/1024.0);
++            return false;
++        }
++
++        d.borrow_bytes = 0;
++        size_t n_layers[2] = {};
++        int32_t n_slots[2] = {};
++        for (const item & it : items) {
++            const group & g = groups[it.ig];
++            n_layers[it.lent] += g.layers.size();
++            n_slots [it.lent] += it.n_slots;
++            if (it.lent) {
++                d.borrow_bytes += (size_t) (it.n_slots*(double) it.bytes/it.max_slots);
++            }
++            LLAMA_LOG_INFO("%s: %2zu layers, %s, %s: %5d slots (%.1f%%), %s\n", __func__, g.layers.size(), ggml_type_name(g.ref.front()->type), ggml_type_name(g.ref.back()->type),
++                it.n_slots, 100.0*it.n_slots/it.max_slots, it.lent ? "lent" : "dedicated");
++        }
++        LLAMA_LOG_INFO("%s: %s: lent %zu layers (%d slots, %.2f MiB), dedicated %zu layers (%d slots), for ubatches of up to %u tokens\n", __func__, name,
++            n_layers[1], n_slots[1], d.borrow_bytes/1024.0/1024.0, n_layers[0], n_slots[0], borrow_n_tokens);
++        if (plan_only) {
++            return true;
++        }
++
++        // no graph was computed yet, the reserved ones only name the old banks
++        d.buf.reset();
++        d.ctx_reserve = std::move(d.ctx);
++        d.ctx = init_ctx(4*layers.size() + 4*items.size());
++        for (const item & it : items) {
++            group & g = groups[it.ig];
++            g.n_slots = it.n_slots;
++            g.lru.init(layers.size(), (int32_t) g.ref[0]->ne[2], g.n_slots);
++            g.banks.clear();
++            g.borrow.on = it.lent; // then get_experts gives its layers the banks of each graph
++            reset_layers(g, g.layers);
++            for (size_t ip = 0; ip < g.ref.size() && !it.lent; ++ip) {
++                const ggml_tensor * t = g.ref[ip];
++                ggml_tensor * bank = ggml_new_tensor_3d(d.ctx.get(), t->type, t->ne[0], t->ne[1], g.n_slots + 1);
++                ggml_format_name(bank, "moe_cache.%d.%s", it.ig, t->name);
++                g.banks.push_back(bank);
++                for (int32_t il : g.layers) {
++                    ggml_tensor * cached = ggml_view_3d(d.ctx.get(), bank, bank->ne[0], bank->ne[1], g.n_slots, bank->nb[1], bank->nb[2], 0);
++                    ggml_format_name(cached, "moe_cache.%s", layers[il].experts[ip]->name);
++                    set_binding(layers[il].experts[ip], { g.id, il, (int32_t) ip, cached, {} });
++                }
++            }
++        }
++        d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, false, "MoE cache");
++        ggml_backend_buffer_clear(d.buf.get(), 0);
++        ggml_backend_buffer_set_usage(d.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
++        return true;
++    }
++
+     // move the last layers of the largest group of device id to a new group in size bytes of its compute buffer
+     // as many layers move as keep the share of cached experts of both groups about the same
+     // plan_only: only the size of the experts that would move is set
+@@ -3068,7 +3728,7 @@ struct llama_moe_cache::impl {
+             return;
+         }
+         const int32_t n_slots = std::min(n_fit, n_move*n_expert);
+-        devices[id].borrow.n_bytes = n_slots*slot_bytes;
++        devices[id].borrow_bytes = n_slots*slot_bytes;
+         if (plan_only) {
+             return;
+         }
+@@ -3106,7 +3766,7 @@ struct llama_moe_cache::impl {
+             }
+         }
+         reset_layers(groups[ib], groups[ib].layers);
+-        devices[id].borrow.ig = ib;
++        groups[ib].borrow.on = true;
+         LLAMA_LOG_INFO("%s: %s: moved %zu layers (%s) to the compute buffer, %d slots, for ubatches of up to %u tokens\n", __func__,
+             name, groups[ib].layers.size(), ggml_type_name(groups[ib].ref.back()->type), groups[ib].n_slots, borrow_n_tokens);
+         // like the source, the moved layers are looked up within the graph, with their own state on the device
+@@ -3128,40 +3788,45 @@ struct llama_moe_cache::impl {
+             return;
+         }
+         const int32_t id = (int32_t) (it - devices.begin());
+-        GGML_ASSERT(devices[id].borrow.ig < 0);
+-        borrow_create(id, size, plan_only);
++        GGML_ASSERT(std::none_of(groups.begin(), groups.end(), [&](const group & g) { return g.id == id && g.borrow.on; }));
++        if (!lend_groups || !lend_create(id, size, plan_only)) {
++            borrow_create(id, size, plan_only);
++        }
+     }
+ 
+     size_t borrow_size(ggml_backend_dev_t dev) const {
+         size_t res = 0;
+         for (const device & d : devices) {
+             if (dev == nullptr || ggml_backend_get_device(d.backend) == dev) {
+-                res += d.borrow.n_bytes;
++                res += d.borrow_bytes;
+             }
+         }
+         return res;
+     }
+ 
+     bool borrow_active() const {
+-        return std::any_of(devices.begin(), devices.end(), [](const device & d) { return d.borrow.ig >= 0; });
++        return std::any_of(groups.begin(), groups.end(), [](const group & g) { return g.borrow.on; });
+     }
+ 
+     // the banks are the first leafs of the graphs of small ubatches, so the graph allocator puts them at the start of the compute buffer
      // as outputs they are not overwritten within a graph, so they keep the experts from one small graph to the next
      void build_borrow(const llm_graph_context & g, bool decoder) {
          borrow_build = nullptr;
@@ -2529,7 +4735,98 @@ index 70dc349..24e03e2 100644
          if (!borrow_active()) {
              return;
          }
-@@ -3273,7 +3740,9 @@ struct llama_moe_cache::impl {
+         auto inp = std::make_unique<borrow_input>(this);
+         const bool small = decoder && !g.cparams.training && g.ubatch.n_tokens > 0 && g.ubatch.n_tokens <= borrow_n_tokens;
+-        for (size_t id = 0; id < devices.size() && small; ++id) {
+-            const int32_t ig = devices[id].borrow.ig;
+-            if (ig < 0) {
++        for (int32_t ig = 0; ig < (int32_t) groups.size() && small; ++ig) {
++            const group & gb = groups[ig];
++            if (!gb.borrow.on) {
+                 continue;
+             }
+-            const group & gb = groups[ig];
+-            ggml_backend_t backend = devices[id].backend;
++            ggml_backend_t backend = devices[gb.id].backend;
+             auto add = [&](ggml_tensor * t) {
+                 ggml_set_output(t);
+                 ggml_backend_sched_set_tensor_backend(g.sched, t, backend);
+@@ -3174,7 +3839,7 @@ struct llama_moe_cache::impl {
+                 ggml_tensor * bank = ggml_new_tensor_3d(g.ctx0, t->type, t->ne[0], t->ne[1], n_total);
+                 GGML_ASSERT(bank->nb[2] == t->nb[2]);
+                 ggml_format_name(bank, "moe_cache.%d.%s", ig, t->name);
+-                inp->devs[id].banks.push_back(add(bank));
++                inp->groups[ig].banks.push_back(add(bank));
+                 llama_moe_cache_scales scale_banks = {};
+                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                     const int64_t rows = gb.scale_rows[ip][k];
+@@ -3184,26 +3849,27 @@ struct llama_moe_cache::impl {
+                         add(scale_banks[k]);
+                     }
+                 }
+-                inp->devs[id].scale_banks.push_back(scale_banks);
++                inp->groups[ig].scale_banks.push_back(scale_banks);
+             }
+         }
+         borrow_build = static_cast<const borrow_input *>(g.res->add_input(std::move(inp)));
+     }
+ 
+-    // before each compute: a graph without the banks of a device overwrites them, a graph with them may have to fill them again
++    // before each compute: a graph without the banks of a group overwrites them, a graph with them may have to fill them again
+     void borrow_prepare(const borrow_input & inp) {
+         borrow_build = nullptr;
+-        for (size_t id = 0; id < devices.size(); ++id) {
+-            borrowed & b = devices[id].borrow;
+-            if (b.ig < 0) {
++        for (size_t ig = 0; ig < groups.size(); ++ig) {
++            group & g = groups[ig];
++            borrowed & b = g.borrow;
++            if (!b.on) {
+                 continue;
+             }
+-            const auto & db = inp.devs[id];
++            const int32_t id = g.id;
++            const auto & db = inp.groups[ig];
+             if (db.banks.empty()) {
+                 b.buf = nullptr;
+                 continue;
+             }
+-            group & g = groups[b.ig];
+             const ggml_tensor * first = db.banks[0];
+             GGML_ASSERT(first->buffer != nullptr && first->data != nullptr && first->ne[2] == g.n_slots + n_zero + 1);
+ 
+@@ -3220,7 +3886,9 @@ struct llama_moe_cache::impl {
+             ggml_backend_synchronize(devices[id].backend);
+ 
+             // the zero slots must read zero, and CUDA MMQ reads past the end of an expert
+-            for (size_t ip = 0; ip < g.banks.size(); ++ip) {
++            // local addition: with unified memory (Metal) and no zero slots nothing reads a slot before it is filled, LLAMA_MOE_CACHE_LEND_NO_CLEAR=1 skips this
++            static const bool env_no_clear = getenv("LLAMA_MOE_CACHE_LEND_NO_CLEAR") && atoi(getenv("LLAMA_MOE_CACHE_LEND_NO_CLEAR"));
++            for (size_t ip = 0; ip < g.banks.size() && !(env_no_clear && g_prof.unified && n_zero == 0); ++ip) {
+                 ggml_backend_tensor_memset(g.banks[ip], 0, 0, ggml_nbytes(g.banks[ip]));
+                 for (ggml_tensor * scale_bank : g.scale_banks[ip]) {
+                     if (scale_bank != nullptr) {
+@@ -3232,13 +3900,18 @@ struct llama_moe_cache::impl {
+             // the use statistics of the experts stay (see reset_slots), so get those of the device first
+             download(g);
+             reset_group(g);
++            if (bias != nullptr && lend_groups) {
++                for (int32_t il : g.layers) {
++                    update_bias(il); // the first layers read their bias before a lookup of this graph updates it
++                }
++            }
+             // the next lookup within the graph uploads the empty slots (see upload)
+             g.dev.host_newer = true;
+ 
+             b.buf      = first->buffer;
+             b.data     = first->data;
+             b.buf_size = ggml_backend_buffer_get_size(first->buffer);
+-            devices[id].n_fill++;
++            b.n_fill++;
+ 
+             const size_t offset = (const char *) first->data - (const char *) ggml_backend_buffer_get_base(first->buffer);
+             LLAMA_LOG_DEBUG("%s: %s: filling the banks of %zu layers at offset %zu\n", __func__, ggml_backend_buft_name(devices[id].buft), g.layers.size(), offset);
+@@ -3273,7 +3946,9 @@ struct llama_moe_cache::impl {
                      read_upload(w, 0, bank, (size_t) slot*expert_size, (size_t) count*expert_size);
                  } else if (use_reader) {
                      uploads.push_back({ bank, (size_t) slot*expert_size, (const uint8_t *) w->data, (size_t) count*expert_size });
@@ -2540,7 +4837,7 @@ index 70dc349..24e03e2 100644
                      uploads.clear();
                  } else {
                      ggml_backend_tensor_set_async(backend, bank, w->data, (size_t) slot*expert_size, (size_t) count*expert_size);
-@@ -3293,6 +3762,9 @@ struct llama_moe_cache::impl {
+@@ -3293,6 +3968,9 @@ struct llama_moe_cache::impl {
                  const int32_t s = slot + e;
                  const int32_t key = g.lru.make_key(il, e);
                  g.lru.use(il, key);
@@ -2550,7 +4847,32 @@ index 70dc349..24e03e2 100644
                  g.lru.key_of[s] = key;
                  g.lru.slot_map[il][e] = s;
                  g.lru.move(s, g.lru.class_of(key));
-@@ -3398,6 +3870,14 @@ bool llama_moe_cache::required(const llama_model & model) {
+@@ -3373,10 +4051,20 @@ struct llama_moe_cache::impl {
+                 stats_host.hits, stats_host.misses, stats_host.fallback_experts,
+                 n_host > 0 ? 100.0*stats_host.hits/n_host : 0.0, stats_host.reads, stats_host.bytes/1024.0/1024.0);
+         }
+-        for (const device & d : devices) {
+-            if (d.borrow.ig >= 0) {
+-                LLAMA_LOG_INFO("llama_moe_cache: %s compute buffer: %zu layers, %d slots, filled %lld times\n", ggml_backend_buft_name(d.buft),
+-                    groups[d.borrow.ig].layers.size(), groups[d.borrow.ig].n_slots, (long long) d.n_fill);
++        for (size_t id = 0; id < devices.size(); ++id) {
++            size_t  n_layers = 0;
++            int32_t n_slots  = 0;
++            int64_t n_fill   = 0;
++            for (const group & g : groups) {
++                if (g.id == (int32_t) id && g.borrow.on) {
++                    n_layers += g.layers.size();
++                    n_slots  += g.n_slots;
++                    n_fill    = std::max(n_fill, g.borrow.n_fill);
++                }
++            }
++            if (n_layers > 0) {
++                LLAMA_LOG_INFO("llama_moe_cache: %s compute buffer: %zu layers, %d slots, filled %lld times\n", ggml_backend_buft_name(devices[id].buft),
++                    n_layers, n_slots, (long long) n_fill);
+             }
+         }
+     }
+@@ -3398,6 +4086,14 @@ bool llama_moe_cache::required(const llama_model & model) {
      return false;
  }
  
@@ -2565,7 +4887,7 @@ index 70dc349..24e03e2 100644
  ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w, int32_t il) const {
      return pimpl->get_experts(w, il);
  }
-@@ -3546,6 +4026,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -3546,6 +4242,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
      // the callback reads the selected experts, uploads the missing ones and updates the slot map
      ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
@@ -2573,7 +4895,7 @@ index 70dc349..24e03e2 100644
      if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
          return skip();
      }
-@@ -3553,6 +4034,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -3553,6 +4250,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      g.cb(slots, "ffn_moe_slots", il);
  
      pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
@@ -2581,7 +4903,7 @@ index 70dc349..24e03e2 100644
  
      // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
      ggml_build_forward_expand(g.gf, slots);
-@@ -3647,10 +4129,29 @@ bool llama_moe_cache::upload_experts(ggml_backend_t backend, const ggml_tensor *
+@@ -3647,10 +4345,29 @@ bool llama_moe_cache::upload_experts(ggml_backend_t backend, const ggml_tensor *
      return true;
  }
  
@@ -2611,7 +4933,7 @@ index 70dc349..24e03e2 100644
      }
  }
  
-@@ -3663,11 +4164,11 @@ uint32_t llama_moe_cache::borrow_n_tokens() const {
+@@ -3663,11 +4380,11 @@ uint32_t llama_moe_cache::borrow_n_tokens() const {
  }
  
  uint32_t llama_moe_cache::borrow_n_tokens(const llama_model & model, ggml_backend_dev_t dev) {
@@ -2625,6 +4947,36 @@ index 70dc349..24e03e2 100644
          n_tokens--;
      }
      return n_tokens;
+@@ -3720,8 +4437,8 @@ bool llama_moe_cache::borrow_active() const {
+ }
+ 
+ void llama_moe_cache::borrow_invalidate() {
+-    for (auto & d : pimpl->devices) {
+-        d.borrow.buf = nullptr;
++    for (auto & g : pimpl->groups) {
++        g.borrow.buf = nullptr;
+     }
+ }
+ 
+@@ -3732,14 +4449,11 @@ void llama_moe_cache::build_borrow(const llm_graph_context & g, bool decoder) co
+ llama_test_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t dev) const {
+     llama_test_moe_cache_borrow_info res = {};
+     res.n_tokens = pimpl->borrow_n_tokens;
+-    for (const auto & d : pimpl->devices) {
+-        if (ggml_backend_get_device(d.backend) != dev) {
+-            continue;
+-        }
+-        if (d.borrow.ig >= 0) {
+-            res.n_layers = (int32_t) pimpl->groups[d.borrow.ig].layers.size();
++    for (const auto & g : pimpl->groups) {
++        if (g.borrow.on && ggml_backend_get_device(pimpl->devices[g.id].backend) == dev) {
++            res.n_layers += (int32_t) g.layers.size();
++            res.n_fill    = std::max(res.n_fill, g.borrow.n_fill);
+         }
+-        res.n_fill = d.n_fill;
+     }
+     return res;
+ }
 diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
 index ad2ac38..34e0dcf 100644
 --- a/src/llama-moe-cache.h
@@ -2785,14 +5137,25 @@ index 8471746..35a680b 100644
          res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
  
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index e9b8000..3499801 100644
+index e9b8000..13de804 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -4878,7 +4878,8 @@ private:
+@@ -4878,7 +4878,19 @@ private:
                          slot.prompt.tokens.push_back(cur_tok);
  
                          // break at the last user message, or at user messages at least min step past the last checkpoint
 -                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
++                        // local addition: LLAMA_SERVER_SHORT_PROMPT=n reads the last n or fewer new tokens of a prompt in pieces that fit
++                        // the MoE cache, LLAMA_SERVER_SHORT_PIECE tokens each: a larger piece reads its experts again and empties the lent part
++                        {
++                            static const int n_short = getenv("LLAMA_SERVER_SHORT_PROMPT") ? atoi(getenv("LLAMA_SERVER_SHORT_PROMPT")) : 0;
++                            static const int n_piece = getenv("LLAMA_SERVER_SHORT_PIECE")  ? atoi(getenv("LLAMA_SERVER_SHORT_PIECE"))  : 7;
++                            const int n_added = batch.size() - n_tokens_prev;
++                            if (n_short > 0 && n_added >= n_piece && slot.task->n_tokens() - (slot.prompt.n_tokens() - n_added) <= n_short) {
++                                break;
++                            }
++                        }
++
 +                        // local addition: not when only one checkpoint is kept, the one near the end of the prompt replaces it at once
 +                        if (do_checkpoint && params_base.n_ctx_checkpoints > 1 && spans.is_user_start(slot.prompt.n_tokens())) {
                              const auto pos = slot.prompt.n_tokens();

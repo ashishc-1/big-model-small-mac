@@ -7,17 +7,24 @@ The always-used weights stay in memory and the experts stream from the SSD, thro
 
 ## Mistral 5 Nano (current main model)
 
-Mistral 5 Nano, also published as NemoChonk Nano 95B-A7B Preview, in the [GSQ-RCO builds of ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF). It uses 10 of 512 experts per layer, so it streams from the SSD like Flash-Next. No draft model, 3000 MiB expert cache, three mixed topics, 360 tokens, temperature 0:
+Mistral 5 Nano, also published as NemoChonk Nano 95B-A7B Preview, in the [GSQ-RCO builds of ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF). It uses 10 of 512 experts per layer, so it streams from the SSD like Flash-Next. No draft model, temperature 0, routing preference 0.8, mixed topics:
 
-| Build | File | Speed | Peak memory | Perplexity on human-written maths, code and questions, 5 pieces of 1,024 tokens |
-|---|---:|---:|---:|---:|
-| IQ2_XXS (`./llm small`) | 28.1 GB | 19.3 tok/s | 7.2 GB | 3.16 |
-| IQ2_S (`./llm`) | 34.1 GB | 16.7 tok/s | 8.0 GB | **2.79** |
+| Build and engine | Expert cache | Speed | Peak memory |
+|---|---:|---:|---:|
+| IQ2_XXS, first port | 3000 MiB | 19.3 tok/s | 7.2 GB |
+| IQ2_S, first port | 3000 MiB | 16.7 tok/s | 8.0 GB |
+| IQ2_S, even lending and new kernels | 1200 MiB | 16.8 tok/s | **6.1 GB** |
+| IQ2_S, even lending and new kernels (`./llm`) | 2000 MiB | **18.3 tok/s** (900 tokens, five topics) | 7.1 GB |
 
+Perplexity on human-written maths, code and questions (5 pieces of 1,024 tokens): IQ2_XXS 3.16, IQ2_S **2.79**.
+
+- `--spec-type ngram-simple` with 6 and 6 tokens copies from the context without a draft model: an edit task went from 18.0 to 25.1 tok/s, ordinary writing did not change, same text.
+- A follow-up message of 28 tokens starts after 0.8 s (1.9 s before), one of 85 tokens after 2.4 s (3.2 s).
+- The new kernels against the old ones: KL 0.00002 at 3 rows, below 0.00001 at 1 row.
 - The lookahead gives the same text as without it on three prompts (routing preference off, temperature 0).
 - Routing preference `d = 0.8` on IQ2_XXS, 359 tokens: KL 0.0026, same top token 98.6%, perplexity x1.009, SSD reads 151 to 59 MB per token.
 - Strict quiz of 22 questions, with thinking and a limit of 4,000 tokens: IQ2_S 22 right (16.6 tok/s over 14,042 tokens), IQ2_XXS 21 right (18.5 tok/s over 15,738). Flash-Next got 20 without thinking and a limit of 1,500, so it is not directly comparable.
-- A 0.46 GB DFlash2 draft keeps the text identical but is not faster yet (18.3 tok/s) and takes 1.4 GB more.
+- A 0.46 GB DFlash2 draft kept the text identical but was not faster on IQ2_XXS before the new kernels (18.3 against 19.3 tok/s) and took 1.4 GB more.
 - Prompts on IQ2_S: 43 tokens in 3.0 s, 574 in 7.3 s, 26 in 2.2 s (12.5, 10.2 and 2.7 s before the split at the last user message was dropped and pieces of 8 to 31 tokens went to the GPU). KL of the GPU path for 31 tokens: 0.00009.
 
 ## Results on Qwen3.8-Flash-Next
@@ -51,6 +58,11 @@ Qwen4-35B-A3B, GSQ-RCO IQ3_XXS, reached 25.5 tok/s on the three short prompts.
 | `LLAMA_MOE_CACHE_BORROW=1` | Lends the prompt compute buffer to the expert cache between prompts, also on Metal. |
 | `LLAMA_DRAFT_RESERVE_BLOCK=1`, `LLAMA_LAYER_INP_EARLY=1` | Smaller compute buffers with a DFlash draft. Together with the next row, Flash-Next went from 8.8 to 7.9 GB peak (one topic). |
 | `LLAMA_MOE_PROMPT_DIRECT=1`, `LLAMA_MOE_CACHE_WORKER_BUF=1`, `LLAMA_CPU_COMPUTE_RELEASE=1` | Reads prompt experts straight into shared memory and drops temporary buffers: 9.0 to 8.3 GB peak on Mistral IQ2_S, same text. |
+| `LLAMA_MOE_CACHE_LEND_GROUPS=1`, `LLAMA_MOE_CACHE_LEND_NO_CLEAR=1` | Lends the prompt compute buffer to many expert groups, so that all layers get about the same share. One group used to get all of it. |
+| `GGML_SCHED_EXPERT_ARENA=1` | Experimental, off: one shared area for the expert copies of a prompt. |
+| `GGML_METAL_IQ_FAST=1`, `GGML_METAL_IQ_ACT=1` | Faster few-row kernels for IQ1 to IQ4_XS, with the squared ReLU inside the up projection. |
+| `GGML_METAL_HC_FUSE=1`, `GGML_METAL_SSM_CONV_ROWS=1`, `GGML_METAL_GDN_SKIP_PAD=1`, `GGML_METAL_TOPK_CACHE_SIG=1` | Cheaper hyper-connection, convolution, delta-net and router steps. |
+| `LLAMA_SERVER_SHORT_PROMPT=100` | Reads the last 100 or fewer new tokens of a prompt in 7-token pieces through the expert cache. |
 | `GGML_OP_OFFLOAD_MIN_BATCH=8` (upstream option) | Prompt pieces that do not fit the small per-format pools of a mixed build run on the GPU, not the CPU: 31 tokens in 1.65 s instead of 7.7 s. |
 | `LLAMA_MOE_PROMPT_AHEAD`, `LLAMA_MOE_PROMPT_PREDICT`, `LLAMA_MOE_CACHE_MAX_BATCH` | Experimental prompt read-ahead, off in the launcher. |
 | `DBG_SKIP_MMA=prefix` | Uses the mat-vec kernels for tensors with this name prefix. |
