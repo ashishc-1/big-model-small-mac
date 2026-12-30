@@ -16,9 +16,9 @@ Mistral 5 Nano, also published as NemoChonk Nano 95B-A7B Preview, in the [GSQ-RC
 
 - The lookahead gives the same text as without it on three prompts (routing preference off, temperature 0).
 - Routing preference `d = 0.8` on IQ2_XXS, 359 tokens: KL 0.0026, same top token 98.6%, perplexity x1.009, SSD reads 151 to 59 MB per token.
-- Strict quiz of 22 questions on IQ2_XXS: 21 right, with thinking and a limit of 4,000 tokens. Flash-Next got 20 without thinking and a limit of 1,500, so the two are not directly comparable.
+- Strict quiz of 22 questions, with thinking and a limit of 4,000 tokens: IQ2_S 22 right (16.6 tok/s over 14,042 tokens), IQ2_XXS 21 right (18.5 tok/s over 15,738). Flash-Next got 20 without thinking and a limit of 1,500, so it is not directly comparable.
 - A 0.46 GB DFlash2 draft keeps the text identical but is not faster yet (18.3 tok/s) and takes 1.4 GB more.
-- Prompts are still slow: about 10 s for 574 tokens on IQ2_S.
+- Prompts on IQ2_S: 43 tokens in 3.0 s, 574 in 7.3 s, 26 in 2.2 s (12.5, 10.2 and 2.7 s before the split at the last user message was dropped and pieces of 8 to 31 tokens went to the GPU). KL of the GPU path for 31 tokens: 0.00009.
 
 ## Results on Qwen3.8-Flash-Next
 
@@ -51,6 +51,7 @@ Qwen4-35B-A3B, GSQ-RCO IQ3_XXS, reached 25.5 tok/s on the three short prompts.
 | `LLAMA_MOE_CACHE_BORROW=1` | Lends the prompt compute buffer to the expert cache between prompts, also on Metal. |
 | `LLAMA_DRAFT_RESERVE_BLOCK=1`, `LLAMA_LAYER_INP_EARLY=1` | Smaller compute buffers with a DFlash draft. Together with the next row, Flash-Next went from 8.8 to 7.9 GB peak (one topic). |
 | `LLAMA_MOE_PROMPT_DIRECT=1`, `LLAMA_MOE_CACHE_WORKER_BUF=1`, `LLAMA_CPU_COMPUTE_RELEASE=1` | Reads prompt experts straight into shared memory and drops temporary buffers: 9.0 to 8.3 GB peak on Mistral IQ2_S, same text. |
+| `GGML_OP_OFFLOAD_MIN_BATCH=8` (upstream option) | Prompt pieces that do not fit the small per-format pools of a mixed build run on the GPU, not the CPU: 31 tokens in 1.65 s instead of 7.7 s. |
 | `LLAMA_MOE_PROMPT_AHEAD`, `LLAMA_MOE_PROMPT_PREDICT`, `LLAMA_MOE_CACHE_MAX_BATCH` | Experimental prompt read-ahead, off in the launcher. |
 | `DBG_SKIP_MMA=prefix` | Uses the mat-vec kernels for tensors with this name prefix. |
 | `LLAMA_MOE_CACHE_PROF=1`, `GGML_METAL_PROF=1..3` | Timing output. |
@@ -89,7 +90,7 @@ cmake -B build-arm -DCMAKE_BUILD_TYPE=Release -DGGML_METAL_EMBED_LIBRARY=ON && c
 ```
 
 `llm` expects the server in `engine/app` and the models in `models/`. The models are
-[ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) and
+[ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) and
 [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF).
 Flash-Next also goes through `tools/hc_to_q8.py`, which stores its 16-bit hyper-connection matrices as Q8_0.
 

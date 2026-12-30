@@ -2784,3 +2784,17 @@ index 8471746..35a680b 100644
  
          res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
  
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index e9b8000..3499801 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4878,7 +4878,8 @@ private:
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
++                        // local addition: not when only one checkpoint is kept, the one near the end of the prompt replaces it at once
++                        if (do_checkpoint && params_base.n_ctx_checkpoints > 1 && spans.is_user_start(slot.prompt.n_tokens())) {
+                             const auto pos = slot.prompt.n_tokens();
+                             const auto & checkpoints = slot.prompt.checkpoints;
+ 
