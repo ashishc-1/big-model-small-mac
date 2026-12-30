@@ -27,7 +27,7 @@ int main(int c, char **v) {
             const float * l = llama_get_logits_ith(x, j); float mx = -1e30f; int am = 0; for (int k = 0; k < V; k++) if (l[k] > mx) { mx = l[k]; am = k; } double z = 0; for (int k = 0; k < V; k++) z += exp((double) l[k] - mx); const double lz = log(z) + mx; const int nx = tk[i+j+1];
             if (save) { for (int k = 0; k < V; k++) h[k] = (__fp16) (l[k] - mx); fwrite(h.data(), 2, V, r); nll += lz - l[nx]; cnt++; continue; }
             if (fread(h.data(), 2, V, r) != (size_t) V) return 6; double zr = 0; float hm = -1e30f; int ar = 0; for (int k = 0; k < V; k++) { zr += exp((double) h[k]); if (h[k] > hm) { hm = h[k]; ar = k; } } const double lr = log(zr);
-            double d = 0; for (int k = 0; k < V; k++) { const double p = h[k] - lr; if (p > -18) d += exp(p)*(p - (l[k] - lz)); } if (cnt >= 32) { kl += d; } agree += am == ar; nll += lz - l[nx]; nr += lr - h[nx]; cnt++; }
+            double d = 0; for (int k = 0; k < V; k++) { const double p = h[k] - lr; if (p > -18) d += exp(p)*(p - (l[k] - lz)); } if (cnt >= 32) { kl += d; } agree += am == ar; nll += lz - l[nx]; nr += lr - h[nx]; { char pc[64]; int pl = llama_token_to_piece(vo, nx, pc, 63, 0, true); pc[pl > 0 ? pl : 0] = 0; for (char * q = pc; *q; q++) if (*q == '\n') *q = '~'; fprintf(stderr, "POS %d %.4f %.4f %s\n", cnt, (lz - l[nx]) - (lr - h[nx]), d, pc); } cnt++; }
     }
     if (save) printf("reference: %d tokens, perplexity %.4f, %.0f ms per step of %d\n", cnt, exp(nll/cnt), dec/((n + B - 1)/B)*1e3, B);
     else printf("KL %.5f | same top token %.1f%% | perplexity %.4f vs %.4f | %.0f ms per step of %d\n", kl/std::max(1, cnt - 32), 100.0*agree/cnt, exp(nll/cnt), exp(nr/cnt), dec/((n + B - 1)/B)*1e3, B);

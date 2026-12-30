@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
-index b350677..1117033 100644
+index b350677..f6c2d4c 100644
 --- a/ggml/src/ggml-metal/ggml-metal-context.m
 +++ b/ggml/src/ggml-metal/ggml-metal-context.m
 @@ -11,6 +11,7 @@
@@ -10,7 +10,7 @@ index b350677..1117033 100644
  
  #undef MIN
  #undef MAX
-@@ -251,11 +252,94 @@ void ggml_metal_free(ggml_metal_t ctx) {
+@@ -251,11 +252,103 @@ void ggml_metal_free(ggml_metal_t ctx) {
      return ctx->name;
  }
  
@@ -99,13 +99,22 @@ index b350677..1117033 100644
 +    const int64_t t_sync = g_mprof.on ? ggml_time_us() : 0;
      // wait for any backend operations to finish
      if (ctx->cmd_buf_last) {
++        // local addition: GGML_METAL_SPIN_US=n polls for up to n microseconds before sleeping, the wake-up costs more than a short graph
++        static int spin_us = -1;
++        if (spin_us < 0) { const char * e = getenv("GGML_METAL_SPIN_US"); spin_us = e ? atoi(e) : 0; }
++        if (spin_us > 0) {
++            const int64_t t_end = ggml_time_us() + spin_us;
++            while ([ctx->cmd_buf_last status] < MTLCommandBufferStatusCompleted && ggml_time_us() < t_end) {
++                for (int i = 0; i < 64; i++) { __asm__ volatile("isb"); }
++            }
++        }
          [ctx->cmd_buf_last waitUntilCompleted];
          ctx->cmd_buf_last = nil;
 +        if (g_mprof.on) { g_mprof.wait_us += ggml_time_us() - t_sync; }
      }
  
      // check status of all command buffers
-@@ -302,6 +386,7 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
+@@ -302,6 +395,7 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
                  return;
              }
  
@@ -113,7 +122,7 @@ index b350677..1117033 100644
              [cmd_buf release];
          }
  
-@@ -490,6 +575,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -490,6 +584,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
      // keep the memory wired
      ggml_metal_device_rsets_keep_alive(ctx->dev);
  
@@ -123,7 +132,7 @@ index b350677..1117033 100644
      // submit the ggml compute graph to the GPU by creating command buffers and encoding the ops in them
      // the first n_main nodes are encoded and submitted for processing directly by the calling thread
      // while these nodes are processing, we start n_cb threads to enqueue the rest of the nodes
-@@ -567,7 +655,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -567,7 +664,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
          // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
          // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
          if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
@@ -134,7 +143,7 @@ index b350677..1117033 100644
  
              for (int i0 = 0; i0 < gf->n_nodes; ) {
                  // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
-@@ -597,6 +687,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -597,6 +696,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
  
                  [cmd_buf commit];
  
@@ -143,7 +152,7 @@ index b350677..1117033 100644
                  // checked and released by ggml_metal_synchronize
                  [ctx->cmd_bufs_ext addObject:cmd_buf];
  
-@@ -604,6 +696,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -604,6 +705,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
  
                  i0 = i1;
              }
@@ -152,16 +161,21 @@ index b350677..1117033 100644
              return GGML_STATUS_SUCCESS;
          }
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-index 6cd2419..4231eed 100644
+index 6cd2419..28ca9fe 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-@@ -2854,7 +2854,10 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+@@ -2854,7 +2854,15 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
          return ggml_metal_op_fwht(ctx, idx);
      }
  
 -    if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
 +    static const char * skip_mma = getenv("DBG_SKIP_MMA"); // prefix of the tensors that use the mat-vec kernels, or "all"
-+    const bool no_mma = skip_mma && (!strcmp(skip_mma, "all") || !strncmp(op->name, skip_mma, strlen(skip_mma)));
++    bool no_mma = false; // comma separated prefixes
++    for (const char * q = skip_mma; q && *q && !no_mma; ) {
++        const char * e = strchr(q, ','); const size_t len = e ? (size_t) (e - q) : strlen(q);
++        no_mma = !strncmp(q, "all", std::max<size_t>(len, 3)) || !strncmp(op->name, q, len);
++        q = e ? e + 1 : nullptr;
++    }
 +
 +    if (!no_mma && props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
          return ggml_metal_op_mul_mat_mma(ctx, idx);
@@ -282,7 +296,7 @@ index 2b7cb6b..6691f14 100644
  
          std::vector<ggml_backend_buffer_ptr> bufs;
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 70dc349..ec0b2f4 100644
+index 70dc349..afd90aa 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -155,7 +155,7 @@ struct moe_cache_lru {
@@ -509,7 +523,7 @@ index 70dc349..ec0b2f4 100644
  
          stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
          st.hits   += n_hit;
-@@ -2949,11 +3093,121 @@ struct llama_moe_cache::impl {
+@@ -2949,11 +3093,125 @@ struct llama_moe_cache::impl {
          st.bytes  += bytes;
  
          // the next copy synchronizes the backend before it changes the slot map again
@@ -569,7 +583,9 @@ index 70dc349..ec0b2f4 100644
 +        const int32_t * slots = lru.slot_map[l.phys_il >= 0 ? l.phys_il : il];
 +        float * b = (float *) ((char *) bias->data + il*bias->nb[1]);
 +        for (int32_t e = 0; e < lru.n_expert; ++e) {
-+            b[e] = slots[e] < lru.n_slots ? bias_d : 0.0f;
++            // not the experts that only the warmup put there: nothing in this text has selected them
++            const bool wanted = lru.crf[lru.make_key(l.phys_il >= 0 ? l.phys_il : il, e)] > 0.0f || (il == pf_next && pf_keep[e]);
++            b[e] = slots[e] < lru.n_slots && wanted ? bias_d : 0.0f;
 +        }
 +    }
 +
@@ -578,6 +594,7 @@ index 70dc349..ec0b2f4 100644
 +    std::vector<uint8_t> pf_keep, pf_mark;
 +    std::vector<int32_t> pf_list;
 +    int32_t pf_layer = -1;
++    int32_t pf_next  = -1; // layer of pf_keep
 +
 +    void lookahead(ggml_backend_t backend, int32_t il, int32_t pil, const ggml_tensor * pred) {
 +        static const int max_reads = getenv("LLAMA_MOE_CACHE_LOOKAHEAD_READS") ? atoi(getenv("LLAMA_MOE_CACHE_LOOKAHEAD_READS")) : 4; // per token
@@ -590,6 +607,7 @@ index 70dc349..ec0b2f4 100644
 +        const int32_t * slots = g.lru.slot_map[pnext];
 +        const int64_t k = pred->ne[0], n_tokens = pred->ne[1];
 +        pf_keep.assign(g.lru.n_expert, 0);
++        pf_next = il + 1;
 +        pf_list.clear();
 +        // by rank first, so that the likeliest experts of every token come before the unlikely ones
 +        for (int64_t r = 0; r < k; ++r) {
@@ -632,7 +650,7 @@ index 70dc349..ec0b2f4 100644
      // experts not in host memory are read into a staging buffer, the upload is synchronous so that the buffer can be reused
      // in chunks, so that the buffer stays small (on wasm32 the heap does not shrink)
      void read_upload(const ggml_tensor * w, size_t w_offs, ggml_tensor * dst, size_t offs, size_t size) {
-@@ -3398,6 +3652,11 @@ bool llama_moe_cache::required(const llama_model & model) {
+@@ -3398,6 +3656,11 @@ bool llama_moe_cache::required(const llama_model & model) {
      return false;
  }
  
@@ -644,7 +662,7 @@ index 70dc349..ec0b2f4 100644
  ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w, int32_t il) const {
      return pimpl->get_experts(w, il);
  }
-@@ -3546,6 +3805,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -3546,6 +3809,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
      // the callback reads the selected experts, uploads the missing ones and updates the slot map
      ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
