@@ -2,6 +2,9 @@
 """Copies the freshly built engine libraries into engine/app, which the launcher uses."""
 import glob, os, shutil
 R = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if not os.path.exists(f'{R}/engine/app/llama-server'): # first installation: the server and every library next to it
+    B = os.environ.get('ENG', f'{R}/engine/src/build-arm/bin'); os.makedirs(f'{R}/engine/app', exist_ok=True)
+    for f in ['llama-server'] + [os.path.basename(x) for x in glob.glob(f'{B}/lib*.dylib')]: shutil.copy2(f'{B}/{f}', f'{R}/engine/app/{f}', follow_symlinks=False)
 for l in ('libllama', 'libggml', 'libggml-base', 'libggml-cpu', 'libggml-metal', 'libggml-blas'):
     f = [x for x in glob.glob(f'{R}/engine/app/{l}.*.*.*.dylib') if not os.path.islink(x)][0]
     s = os.environ.get('ENG', f'{R}/engine/src/build-arm/bin') + '/' + os.path.basename(f); shutil.copy(s, f + '.new'); os.replace(f + '.new', f)

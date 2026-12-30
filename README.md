@@ -1,148 +1,74 @@
-# Local LLM optimizing test
+# Local LLM: a 95B model on a 16 GB Mac
 
-Running mixture-of-experts models that are much larger than memory on a 16 GB MacBook Pro (M2 Pro, 19-core GPU, 512 GB SSD).
-The always-used weights stay in memory and the experts stream from the SSD, through a patched llama.cpp.
+This runs **Mistral 5 Nano (95 billion parameters, a 34 GB file) on a 16 GB MacBook Pro at about 26 tokens per second, using about 8 GB of memory.** It comes with a small native Mac app. Nothing you type leaves the Mac.
 
-**Status: experimental.** Everything was measured on one Mac.
+It works because a mixture-of-experts model uses only a small part of itself for each token. The parts that are always needed stay in memory. The others, the experts, are read from the SSD when they are needed, as far as possible while the GPU is busy with something else.
 
-## Mistral 5 Nano (current main model)
+**Status: experimental.** It was built and measured on a single Mac. If you try it on another one, please open an issue with your numbers, good or bad.
 
-Mistral 5 Nano, also published as NemoChonk Nano 95B-A7B Preview, in the [GSQ-RCO builds of ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF). It uses 10 of 512 experts per layer, so it streams from the SSD like Flash-Next. No draft model, temperature 0, routing preference 0.8, five mixed topics, 600 tokens, nothing else running, IQ2_S build:
+## What you get
 
-| Routing preference | Expert cache | SSD reads per token | Speed | Peak memory | Perplexity, tuning text | Perplexity, held-out text |
-|---|---:|---:|---:|---:|---:|---:|
-| 0 (exact) | | about 200 MB | | | 3.568 | 2.553 |
-| 0.8 | 2500 MiB | 91 MB | 21.9 tok/s | 8.2 GB | -0.8% | +0.1% |
-| **1.2 (default)** | 2500 MiB | 68 MB | **26.0 tok/s** | **8.0 GB** | +1.0% | -0.6% |
-| 1.6 (fast mode) | 2500 MiB | 54 MB | 27.6 tok/s | 8.0 GB | +0.9% | +1.1% |
-| 1.6 (fast mode) | 3500 MiB | 45 MB | 29.2 tok/s | 9.0 GB | | |
-| 2.4 (not offered) | 2500 MiB | 35 MB | 28.9 tok/s | 7.8 GB | +6.6% | +5.0% |
+Measured on a 16-inch MacBook Pro with an M2 Pro (19-core GPU), 16 GB of memory and a 512 GB SSD:
 
-Rows 1.2 and 1.6 are with the newest engine and `--spec-type ngram-simple` as in the app, 0.8 and 2.4 with the one before it. The first port ran at 16.7 tok/s with 8.0 GB. Both texts are 900 tokens of human-written maths, code and exam questions that change topic often, read in steps of 3 tokens. SSD reads are from the speed runs, except the first row.
-
-What did not hold up:
-
-- Per-layer strengths. Layers differ a lot in what a swapped expert costs, and a tuned profile beat the uniform setting on the tuning text (KL 0.042 against 0.044 at the same reads). On the held-out text it lost (0.073 against 0.061), so the setting is uniform.
-- A miss budget (the best missing expert is always loaded), protecting the top 3 experts, and a preference on the weights in place of the logits: on the same line of accuracy against reads, or slightly worse.
-- Cache policies that learn from the router scores of all 512 experts: 77 misses per token against 74 today and 44 with perfect knowledge (`tools/cachelab.py`).
-- Perfect prediction inside a token would end just under 25 tok/s at 91 MB per token, so fewer reads matter more than earlier ones.
-
-Perplexity on human-written maths, code and questions (5 pieces of 1,024 tokens): IQ2_XXS 3.16, IQ2_S **2.79**.
-
-- `--spec-type ngram-simple` with 6 and 6 tokens copies from the context without a draft model: an edit task runs at 29 tok/s, ordinary writing did not change.
-- A follow-up message of 28 tokens starts after 0.7 s (1.9 s before), one of 85 tokens after 2.4 s (3.2 s).
-- The new kernels against the old ones: KL 0.00002 at 3 rows, below 0.00001 at 1 row.
-- The lookahead gives the same text as without it on three prompts (routing preference off, temperature 0).
-- Routing preference `d = 0.8` on IQ2_XXS, 359 tokens: KL 0.0026, same top token 98.6%, perplexity x1.009, SSD reads 151 to 59 MB per token.
-- Strict quiz of 22 questions, with thinking and a limit of 4,000 tokens: IQ2_S 22 right on the first port and 22 right after the early loading was added (21.1 tok/s over 10,387 tokens), IQ2_XXS 21. Flash-Next got 20 without thinking and a limit of 1,500, so it is not directly comparable. Twenty-two questions are a check for damage, not a benchmark.
-- A 0.46 GB DFlash2 draft kept the text identical but does not pay: with the current engine 21.5 tok/s at 9.0 GB, while the same memory spent on the expert cache gives 23.4.
-- Prompts on IQ2_S: 2,448 tokens in 14.3 s (25.8 s at first, 18.6 s with blocks of 3,072 tokens), about half of it SSD reads. KL of a block of 360 tokens against single steps of 3: 0.00009.
-
-## Results on Qwen3.8-Flash-Next
-
-| Qwen3.8-Flash-Next (125B), GSQ-RCO Q2_0 | First run | Now |
+| | Speed | Peak memory |
 |---|---:|---:|
-| Six mixed topics, 1,020 tokens, temperature 0 | not measured | **17.5 tok/s** |
-| Strict quiz, mostly maths, 9,121 tokens in one session | not measured | 25.2 tok/s (before the latest GPU kernels) |
-| Three short prompts | 7.8 tok/s | 20.8 tok/s (before the latest GPU kernels) |
-| Peak system memory taken by the model | 11.8 GB at its worst | **8.8 GB** |
-| Prompt of 1,492 tokens | not measured | 104 tok/s |
+| Default | 26 tokens per second | 8 GB |
+| Fast mode, about 1% higher perplexity | 28 tokens per second | 8 GB |
+| Fast mode with more memory | 29 tokens per second | 9 GB |
 
-Memory is the wired memory of the whole system above idle (`tools/memwatch.py`). The "footprint" of the process misses most of it.
-Qwen4-35B-A3B, GSQ-RCO IQ3_XXS, reached 25.5 tok/s on the three short prompts.
+- A follow-up message starts after about half a second.
+- **Long documents are the weak spot:** reading 2,400 tokens takes about 14 seconds.
+- The speed depends on the SSD. Macs with a slower one will be slower.
 
-## What the patch does
+## What you need
 
-`moe-streaming-metal.patch` applies to llama.cpp `b13810`. Each part is off unless its variable is set.
+- A Mac with Apple Silicon and at least 16 GB of memory, macOS 15 or newer. Only an M2 Pro has been tested.
+- About 47 GB of free disk space (41 GB for the smaller build).
+- Apple's command line tools: `xcode-select --install`
 
-| Variable | Effect |
-|---|---|
-| `GGML_METAL_KEEPALIVE=1` | Keeps the GPU clock up between the short per-layer graphs. About 1.6x on its own in one test. |
-| `LLAMA_MOE_CACHE_UNIFIED=1` | Reads experts from the SSD straight into shared memory, without a staging copy on the GPU. |
-| `LLAMA_MOE_CACHE_LOOKAHEAD=k` | Predicts the next layer's experts with its own router and reads them while the GPU works. The output does not change. |
-| `LLAMA_MOE_CACHE_BIAS=d` | Cache-aware routing: prefers an expert in memory over one that needs a read when their router logits are within `d`. **This changes the output slightly.** |
-| `GGML_METAL_SPIN_US=n` | Polls for a finished GPU graph for up to n microseconds before sleeping. |
-| `GGML_METAL_CHUNK=n` | Graph nodes per GPU command buffer. |
-| `GGML_METAL_Q2_0_NB10=1`, `GGML_METAL_Q2_0_HALF=1` | Faster kernels for the 2-bit experts. |
-| `GGML_METAL_MMA_HEADROOM=1` | Leaves room for other threads in the few-row kernels, replaces `DBG_SKIP_MMA`. |
-| `GGML_METAL_REORDER_WIDE=1`, `GGML_METAL_TOPK_CACHE=1`, `GGML_METAL_MOE_REDUCE_10=1` | Fewer and more parallel GPU dispatches per layer. |
-| `LLAMA_MOE_CACHE_BORROW=1` | Lends the prompt compute buffer to the expert cache between prompts, also on Metal. |
-| `LLAMA_DRAFT_RESERVE_BLOCK=1`, `LLAMA_LAYER_INP_EARLY=1` | Smaller compute buffers with a DFlash draft. Together with the next row, Flash-Next went from 8.8 to 7.9 GB peak (one topic). |
-| `LLAMA_MOE_PROMPT_DIRECT=1`, `LLAMA_MOE_CACHE_WORKER_BUF=1`, `LLAMA_CPU_COMPUTE_RELEASE=1` | Reads prompt experts straight into shared memory and drops temporary buffers: 9.0 to 8.3 GB peak on Mistral IQ2_S, same text. |
-| `LLAMA_MOE_CACHE_LEND_GROUPS=1`, `LLAMA_MOE_CACHE_LEND_NO_CLEAR=1` | Lends the prompt compute buffer to many expert groups, so that all layers get about the same share. One group used to get all of it. |
-| `GGML_METAL_ENCODE_AHEAD=1`, `LLAMA_ONE_OUTPUT=1`, `LLAMA_GDP_ONE=1` | One-token steps: the next GPU work is encoded before it is needed, and the recurrent layers skip copies and padding. |
-| `LLAMA_MIN_P_FIRST=1` | Sampling cuts by `min_p` before it sorts 262,144 logits: 0.04 ms per token in place of 0.48. |
-| `GGML_METAL_BIN_FLAT=1`, `GGML_METAL_HC_PROMPT=1`, `LLAMA_HC_UPDATE_LAST=1`, `GGML_METAL_IQ_MM=1`, `GGML_METAL_GDN_BLOCK=1`, `LLAMA_GDP_CONV_COLS=1`, `LLAMA_GDP_STEPS=1`, `GGML_METAL_BF16_FULL=1` | About 40% less GPU time while reading prompts. |
-| `LLAMA_MOE_CACHE_BIAS_SCALE`, `LLAMA_MOE_CACHE_MISS_BUDGET`, `LLAMA_MOE_CACHE_BUDGET_RANK`, `LLAMA_MOE_CACHE_BIAS_MODE` | Experiments with the routing preference, off: see above. |
-| `LLAMA_MOE_CACHE_EARLY_DEFER=1`, `GGML_METAL_CHUNK_FIRST=16` | The GPU starts the attention at once, the expert lookup runs next to it. |
-| `LLAMA_MOE_CACHE_EARLY=1`, `LLAMA_MOE_CACHE_EARLY_SKIP=1`, `LLAMA_MOE_CACHE_EARLY_PHASES=1` | NemoChonk picks its experts before the attention, so their reads start there, without guessing. Cached experts run while missing ones load. |
-| `GGML_METAL_IQ_MMA=1`, `GGML_METAL_IQ_SHARE=1`, `GGML_METAL_IQ_PARTS=1` | Faster steps of 3 to 8 rows, an expert shared by several tokens is computed once. |
-| `GGML_METAL_EVENT_SYNC=1` | Waits for the GPU on a shared event: shorter gaps between CPU and GPU work. |
-| `LLAMA_ROUTER_BF16=1` | Keeps router matrices in 16 bits when that loses nothing. |
-| `GGML_SCHED_EXPERT_ARENA=1` | On for Mistral with prompt blocks of 3,072 tokens: one shared area for the expert copies of a prompt. |
-| `GGML_METAL_IQ_FAST=1`, `GGML_METAL_IQ_ACT=1` | Faster few-row kernels for IQ1 to IQ4_XS, with the squared ReLU inside the up projection. |
-| `GGML_METAL_HC_FUSE=1`, `GGML_METAL_SSM_CONV_ROWS=1`, `GGML_METAL_GDN_SKIP_PAD=1`, `GGML_METAL_TOPK_CACHE_SIG=1` | Cheaper hyper-connection, convolution, delta-net and router steps. |
-| `LLAMA_SERVER_SHORT_PROMPT=100` | Reads the last 100 or fewer new tokens of a prompt in 7-token pieces through the expert cache. |
-| `GGML_OP_OFFLOAD_MIN_BATCH=8` (upstream option) | Prompt pieces that do not fit the small per-format pools of a mixed build run on the GPU, not the CPU: 31 tokens in 1.65 s instead of 7.7 s. |
-| `LLAMA_MOE_PROMPT_AHEAD`, `LLAMA_MOE_PROMPT_PREDICT`, `LLAMA_MOE_CACHE_MAX_BATCH` | Experimental prompt read-ahead, off in the launcher. |
-| `DBG_SKIP_MMA=prefix` | Uses the mat-vec kernels for tensors with this name prefix. |
-| `LLAMA_MOE_CACHE_PROF=1`, `GGML_METAL_PROF=1..3` | Timing output. |
-
-It also has a faster Q2_0 matrix-vector kernel.
-
-### Cache-aware routing on Flash-Next
-
-Teacher-forced on 399 tokens of prose and maths (an earlier version of this page said code too, the text was cut off before it), 4.5 GB cache, 3 tokens per step, compared with the same model without the preference:
-
-| `d` | SSD reads per token | KL divergence | Same top token | Perplexity on the answers | Time per step |
-|---:|---:|---:|---:|---:|---:|
-| 0 | 191 MB | 0 | 100% | x1 | 225 ms |
-| 0.4 | 112 MB | 0.0065 | 97.5% | not split out | 169 ms |
-| 0.6 | 89 MB | 0.0092 | 98.0% | x0.998 | 146 ms |
-| 0.8 (default) | 71 MB | 0.0150 | 96.7% | x1.002 | 140 ms |
-| 1.0 | 58 MB | 0.0205 | 96.0% | x1.005 | 131 ms |
-
-The rows from 0.6 on only prefer experts that the text has already used. Prompts are read in large batches, which do not use the preference.
-This is a small sample. It has not been checked on standard benchmarks yet.
-
-On a second text of 599 tokens that starts with two code samples, `d = 0.8` gave 52 MB per token instead of 168, KL 0.0118, the same top token 96.8% of the time, and perplexity x0.993 on the answers.
-`LLAMA_MOE_CACHE_PROTECT=4` raised the same top token to 98.2% and cost about 7% speed.
-
-Strict quiz of 22 questions (`tools/quiz`, code is run in a sandbox): 20 right with the preference on. With it off, 17 questions are done so far, 16 right, the same score as with it on.
-
-Tried and dropped: sharing one pass over an expert's weights between drafted tokens (correct, but slower on this GPU),
-llama.cpp's CPU share for cache misses (page faults), and caches above about 7 GB (over the Metal working set limit).
-
-## Rebuild
+## Set it up
 
 ```bash
-git clone --depth 1 -b b13810 https://github.com/ggml-org/llama.cpp engine/src
-cd engine/src && git apply ../../moe-streaming-metal.patch
-cmake -B build-arm -DCMAKE_BUILD_TYPE=Release -DGGML_METAL_EMBED_LIBRARY=ON && cmake --build build-arm -j --target llama-server
+git clone https://github.com/ashishc-1/localLLMoptimizingTest
+cd localLLMoptimizingTest
+./setup.sh
 ```
 
-`llm` expects the server in `engine/app` and the models in `models/`. The models are
-[ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) and
-[ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF).
-Flash-Next also goes through `tools/hc_to_q8.py`, which stores its 16-bit hyper-connection matrices as Q8_0.
+The script builds the engine, downloads the model from Hugging Face (it asks first, checks the file, and can be interrupted and continued) and builds the app. It installs nothing outside the folder and needs no administrator password. `./setup.sh small` uses the 28 GB build, which is a little faster and clearly less accurate.
 
-## Mac app
+Then open **Local LLM.app** in the folder.
 
-`app/build.sh` builds `Local LLM.app`, a native chat app (SwiftUI, no web view, about 95 MB of memory next to the model). It needs Xcode or its command line tools, the engine in `engine/app` and a model in `models/`.
+## The app
 
-- One button starts the model and shuts it down. Shutting down, closing the window or a crash of the app frees all of the model's memory.
-- Chats with streaming, collapsible thinking, tables, code blocks, simple maths, search, text and PDF attachments, three thinking levels and three memory sizes.
-- Chats are JSON files in `~/Library/Application Support/LocalLLM`. The server listens on 127.0.0.1 only, on a random port with a random key.
+- One button starts the model and shuts it down. Shutting down, closing the window, or even a crash of the app frees all of the model's memory.
+- Streaming answers, thinking that you can unfold, tables, code, search, text and PDF attachments.
+- Settings for thinking effort, memory (about 7, 8 or 9 GB) and speed.
+- Chats are plain files in `~/Library/Application Support/LocalLLM`. The model's server listens only on this Mac, on a random port with a random key.
 
-## Tools
+Prefer a browser? `./llm` starts the model with llama.cpp's own web page at `http://127.0.0.1:8080`.
 
-| File | Use |
-|---|---|
-| `llm` | Starts the server: `./llm` or `./llm flash` |
-| `tools/bench.py` | Speed over three prompts |
-| `tools/klcheck.cpp` | Quality cost of a setting against saved reference logits |
-| `tools/simcache.py`, `tools/trace.cpp` | Expert routing traces and cache simulation |
-| `tools/klsplit.py`, `tools/klrow.py` | Quality on the answers only, and SSD reads per token, from the logs |
-| `tools/stepcost.cpp`, `tools/mmbench.cpp`, `tools/idbench.cpp` | GPU cost of a step, of single matrix products and of expert products |
+## How it works
 
-The patch builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT). Model weights keep their own licenses.
+The engine is [llama.cpp](https://github.com/ggml-org/llama.cpp) `b13810` with `moe-streaming-metal.patch`. The main ideas:
+
+1. **Prefer an expert that is already in memory** when the model's router rates it nearly as high as one on the SSD. This changes the output slightly, so its strength was chosen on one text and confirmed on another that was never used for tuning.
+2. **Read experts early.** Mistral's router picks the experts of a layer before the attention of that layer runs, so their reads can start then, without guessing. For the next layer the engine guesses, and more than 9 of 10 of those reads are used.
+3. **Lend memory.** The large buffer for reading prompts becomes expert cache between prompts.
+4. **Faster GPU code** for the 1 to 4 bit formats, the recurrent layers and the router, and less idle time between steps.
+5. **Copy from the conversation** when the model repeats text, which makes editing code faster.
+
+[docs/LAB-NOTES.md](docs/LAB-NOTES.md) has the measurements, every switch, and the ideas that did not work.
+
+## How good are the answers?
+
+The model is a strongly compressed version (about 2.75 bits per weight) made by [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF), who report 98.7% of the original's score over five benchmarks. This project adds its own small change on top (point 1 above): on 900 tokens of held-out text the perplexity of the default setting was 0.6% lower (better) than without it, on the tuning text 1.0% higher. A strict quiz of 22 questions was answered without a mistake. No standard benchmark has been run on this Mac yet.
+
+Like every language model, it makes mistakes and invents facts. Check what matters.
+
+## Thanks and licenses
+
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), which this patch builds on.
+- [ISTA-DASLab](https://huggingface.co/ISTA-DASLab) for the compressed models, and Mistral AI for Mistral 5 Nano. The weights are not part of this repository. They come under the [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md).
+- [MoEShift](https://github.com/davide-troiani/moeshift) (MIT) and [oMLX](https://github.com/jundot/omlx) (Apache-2.0), whose public notes on the same problem were worth reading.
+
+Built by one person together with Claude (Anthropic).
