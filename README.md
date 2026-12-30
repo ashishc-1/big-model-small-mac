@@ -7,13 +7,16 @@ The always-used weights stay in memory and the experts stream from the SSD, thro
 
 ## Results so far
 
-| Model | First run | Now | Expert cache |
-|---|---:|---:|---:|
-| Qwen3.8-Flash-Next (125B), GSQ-RCO Q2_0 | 7.8 tok/s | **20.8 tok/s** | 4.5 GB |
-| Qwen4-35B-A3B, GSQ-RCO IQ3_XXS | 12.0 tok/s | 25.5 tok/s | 4.5 GB |
+| Qwen3.8-Flash-Next (125B), GSQ-RCO Q2_0 | First run | Now |
+|---|---:|---:|
+| Six mixed topics, 1,020 tokens, temperature 0 | not measured | **17.5 tok/s** |
+| Strict quiz, mostly maths, 9,121 tokens in one session | not measured | 25.2 tok/s (before the latest GPU kernels) |
+| Three short prompts | 7.8 tok/s | 20.8 tok/s (before the latest GPU kernels) |
+| Peak system memory taken by the model | 11.8 GB at its worst | **8.8 GB** |
+| Prompt of 1,492 tokens | not measured | 104 tok/s |
 
-Averages over three short prompts (code, prose, maths) at temperature 0, with a DFlash2 draft model. Prose is the slowest:
-16.7 tok/s on Flash-Next. Flash-Next uses cache-aware routing at `d = 0.8`, Qwen4 does not.
+Memory is the wired memory of the whole system above idle (`tools/memwatch.py`). The "footprint" of the process misses most of it.
+Qwen4-35B-A3B, GSQ-RCO IQ3_XXS, reached 25.5 tok/s on the three short prompts.
 
 ## What the patch does
 
@@ -27,6 +30,10 @@ Averages over three short prompts (code, prose, maths) at temperature 0, with a 
 | `LLAMA_MOE_CACHE_BIAS=d` | Cache-aware routing: prefers an expert in memory over one that needs a read when their router logits are within `d`. **This changes the output slightly.** |
 | `GGML_METAL_SPIN_US=n` | Polls for a finished GPU graph for up to n microseconds before sleeping. |
 | `GGML_METAL_CHUNK=n` | Graph nodes per GPU command buffer. |
+| `GGML_METAL_Q2_0_NB10=1`, `GGML_METAL_Q2_0_HALF=1` | Faster kernels for the 2-bit experts. |
+| `GGML_METAL_MMA_HEADROOM=1` | Leaves room for other threads in the few-row kernels, replaces `DBG_SKIP_MMA`. |
+| `GGML_METAL_REORDER_WIDE=1`, `GGML_METAL_TOPK_CACHE=1`, `GGML_METAL_MOE_REDUCE_10=1` | Fewer and more parallel GPU dispatches per layer. |
+| `LLAMA_MOE_CACHE_BORROW=1` | Lends the prompt compute buffer to the expert cache between prompts, also on Metal. |
 | `DBG_SKIP_MMA=prefix` | Uses the mat-vec kernels for tensors with this name prefix. |
 | `LLAMA_MOE_CACHE_PROF=1`, `GGML_METAL_PROF=1..3` | Timing output. |
 
@@ -34,7 +41,7 @@ It also has a faster Q2_0 matrix-vector kernel.
 
 ### Cache-aware routing on Flash-Next
 
-Teacher-forced on 399 tokens of mixed prose, maths and code, 4.5 GB cache, 3 tokens per step, compared with the same model without the preference:
+Teacher-forced on 399 tokens of prose and maths (an earlier version of this page said code too, the text was cut off before it), 4.5 GB cache, 3 tokens per step, compared with the same model without the preference:
 
 | `d` | SSD reads per token | KL divergence | Same top token | Perplexity on the answers | Time per step |
 |---:|---:|---:|---:|---:|---:|
@@ -46,6 +53,11 @@ Teacher-forced on 399 tokens of mixed prose, maths and code, 4.5 GB cache, 3 tok
 
 The rows from 0.6 on only prefer experts that the text has already used. Prompts are read in large batches, which do not use the preference.
 This is a small sample. It has not been checked on standard benchmarks yet.
+
+On a second text of 599 tokens that starts with two code samples, `d = 0.8` gave 52 MB per token instead of 168, KL 0.0118, the same top token 96.8% of the time, and perplexity x0.993 on the answers.
+`LLAMA_MOE_CACHE_PROTECT=4` raised the same top token to 98.2% and cost about 7% speed.
+
+Strict quiz of 22 questions (`tools/quiz`, code is run in a sandbox): 20 right with the preference on. With it off, 17 questions are done so far, 16 right, the same score as with it on.
 
 Tried and dropped: sharing one pass over an expert's weights between drafted tokens (correct, but slower on this GPU),
 llama.cpp's CPU share for cache misses (page faults), and caches above about 7 GB (over the Metal working set limit).

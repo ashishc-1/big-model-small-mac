@@ -1,15 +1,15 @@
 #!/bin/bash
 # Local LLM launcher.  ./llm = Qwen4-35B-A3B (fast)   ./llm flash = Qwen3.8-Flash-Next (smarter, slower)   Ctrl+C stops it.
-# BIAS=x (flash only) prefers experts already in memory when the router nearly ties. 0 = exact model and slower, 0.8 = default.
-# CACHE=MiB sets the memory for streamed experts. The default 4500 leaves room for other apps, 6700 is faster and slows the rest of the Mac.
-D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; PORT="${PORT:-8080}"; CACHE="${CACHE:-4500}"
-export GGML_METAL_KEEPALIVE=1 GGML_METAL_CHUNK=60 GGML_METAL_SPIN_US=4000 DBG_SKIP_MMA=z- LLAMA_MOE_CACHE_UNIFIED=1 LLAMA_MOE_CACHE_DIRECT_IO=1 LLAMA_MOE_CACHE_LOOKAHEAD_READS=2
+# BIAS=x (flash only) prefers experts already in memory when the router nearly ties. 0 = exact model and slower, 0.8 = default. PROTECT=4 always keeps the router's top 4 (closer to the exact model, a little slower).
+# CACHE=MiB sets the memory for streamed experts. The whole model takes about 5.5 GB more than that, check with tools/memwatch.py.
+D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; PORT="${PORT:-8080}"; 
+export GGML_METAL_KEEPALIVE=1 GGML_METAL_CHUNK=60 GGML_METAL_SPIN_US=4000 GGML_METAL_Q2_0_NB10=1 GGML_METAL_Q2_0_HALF=1 GGML_METAL_MMA_HEADROOM=1 GGML_METAL_REORDER_WIDE=1 GGML_METAL_TOPK_CACHE=1 GGML_METAL_MOE_REDUCE_10=1 LLAMA_MOE_CACHE_UNIFIED=1 LLAMA_MOE_CACHE_BORROW=1 LLAMA_MOE_CACHE_DIRECT_IO=1 LLAMA_MOE_CACHE_LOOKAHEAD_READS=2
 case "${1:-qwen}" in
-  qwen)  export LLAMA_MOE_CACHE_LOOKAHEAD=8
+  qwen)  CACHE="${CACHE:-4500}"; export LLAMA_MOE_CACHE_LOOKAHEAD=8
          A=(-m "$D/models/qwen4-35b-iq3xxs/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" -a qwen4-35b -c 32768 -b 512 -ub 256 -md "$D/models/drafts/dflash-Qwen4-35B-A3B-Q8_0.gguf" --spec-draft-n-max 4 --spec-draft-p-min 0.7);;
-  flash) export LLAMA_MOE_CACHE_LOOKAHEAD=10 LLAMA_MOE_CACHE_BIAS="${BIAS:-0.8}"
-         A=(-m "$D/models/flash-next-fast/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf" -a flash-next -c 16384 -b 256 -ub 256 -md "$D/models/drafts/Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf" --spec-draft-n-max 6 --spec-draft-p-min 0.7);;
+  flash) CACHE="${CACHE:-3000}"; export LLAMA_MOE_CACHE_LOOKAHEAD=10 LLAMA_MOE_CACHE_BIAS="${BIAS:-0.8}" LLAMA_MOE_CACHE_PROTECT="${PROTECT:-0}"
+         A=(-m "$D/models/flash-next-fast/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf" -a flash-next -c 16384 -b 1536 -ub 1536 --spec-draft-n-ubatch 256 -md "$D/models/drafts/Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf" --spec-draft-n-max 6 --spec-draft-p-min 0.7);;
   *) echo "usage: ./llm [qwen|flash]"; exit 1;;
 esac
 [ -z "$NO_OPEN" ] && (until curl -sf "http://127.0.0.1:$PORT/health" >/dev/null; do sleep 1; kill -0 $$ 2>/dev/null || exit; done; open "http://127.0.0.1:$PORT") &
-exec nice -n 5 "$D/engine/app/llama-server" --host 127.0.0.1 --port "$PORT" -np 1 -fit off -ngl 99 -t 6 -cmoe -ot per_layer_token_embd=CPU -lm mmap -lzm on -ctk q8_0 -ctv q8_0 -cram 512 --moe-cache-mib "$CACHE" --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --log-verbosity 2 "${A[@]}"
+exec nice -n 5 "$D/engine/app/llama-server" --host 127.0.0.1 --port "$PORT" -np 1 -fit off -ngl 99 -t 6 -cmoe -ot per_layer_token_embd=CPU -lm mmap -lzm on -ctk q8_0 -ctv q8_0 -cram 0 --ctx-checkpoints 1 --moe-cache-mib "$CACHE" --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --log-verbosity 2 "${A[@]}"
