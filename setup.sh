@@ -36,7 +36,7 @@ fi
 say "2/5  Build tools"
 export PATH="$ROOT/engine/venv/bin:$PATH"
 if ! command -v cmake >/dev/null || ! command -v ninja >/dev/null; then
-  mkdir -p engine; /usr/bin/python3 -m venv engine/venv && engine/venv/bin/pip -q install cmake ninja || stop "cmake and ninja could not be installed into engine/venv."
+  mkdir -p engine; /usr/bin/python3 -m venv engine/venv && engine/venv/bin/pip -q --disable-pip-version-check install cmake ninja || stop "cmake and ninja could not be installed into engine/venv."
 fi
 echo "     $(cmake --version | head -1), ninja $(ninja --version)"
 
@@ -44,9 +44,9 @@ say "3/5  Engine (llama.cpp $TAG with this project's patch)"
 WANT=$(shasum -a 256 moe-streaming-metal.patch | cut -c1-16)
 if [ "$(cat engine/app/.patch 2>/dev/null)" != "$WANT" ]; then
   B=engine/build-src
-  rm -rf "$B"; git clone -q --depth 1 -b $TAG https://github.com/ggml-org/llama.cpp "$B"
+  rm -rf "$B"; git -c advice.detachedHead=false clone -q --depth 1 -b $TAG https://github.com/ggml-org/llama.cpp "$B"
   (cd "$B" && git apply ../../moe-streaming-metal.patch) || stop "the patch did not apply."
-  cmake -S "$B" -B "$B/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DGGML_METAL_EMBED_LIBRARY=ON -DLLAMA_BUILD_TESTS=OFF > "$B/cmake.log" 2>&1 || stop "cmake failed, see $B/cmake.log"
+  cmake -S "$B" -B "$B/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DGGML_METAL_EMBED_LIBRARY=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_OPENSSL=OFF -DGGML_CCACHE=OFF > "$B/cmake.log" 2>&1 || stop "cmake failed, see $B/cmake.log"
   echo "     compiling, this takes several minutes"
   cmake --build "$B/build" --target llama-server > "$B/build.log" 2>&1 || stop "the build failed, see $B/build.log"
   ENG="$ROOT/$B/build/bin" /usr/bin/python3 tools/install_engine.py; echo "$WANT" > engine/app/.patch; rm -rf "$B"
