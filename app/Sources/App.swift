@@ -10,6 +10,11 @@ final class Delegate: NSObject, NSApplicationDelegate {
     @NSApplicationDelegateAdaptor(Delegate.self) private var delegate
     @State private var engine = Engine()
     @State private var store = Store()
+
+    init() { // the engine lends more of its reading buffer to the cache now, so the same totals need smaller fixed parts
+        let d = UserDefaults.standard
+        if let new = [1500: 900, 2500: 1850, 3500: 2850][d.integer(forKey: "cache")] { d.set(new, forKey: "cache") }
+    }
     @AppStorage("loadAtStart") private var loadAtStart = true
 
     var body: some Scene {
@@ -35,7 +40,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
 struct SettingsView: View {
     @Environment(Engine.self) private var engine
     @AppStorage("model") private var model = "mistral"
-    @AppStorage("cache") private var cache = 2500
+    @AppStorage("cache") private var cache = 1850
     @AppStorage("fast") private var fast = false
     @AppStorage("sleepAfter") private var sleepAfter = 0
     @AppStorage("loadAtStart") private var loadAtStart = true
@@ -48,7 +53,7 @@ struct SettingsView: View {
         Form {
             Section {
                 Picker("Model", selection: $model) { ForEach(Engine.available) { Text("\($0.name): \($0.detail.lowercased())").tag($0.id) } }
-                Picker("Memory", selection: $cache) { Text("Light, about 7 GB").tag(1500); Text("Balanced, about 8 GB").tag(2500); Text("Fast, about 9 GB").tag(3500) }.disabled(model == "flash")
+                Picker("Memory", selection: $cache) { Text("Light, about 7 GB").tag(900); Text("Balanced, about 8 GB").tag(1850); Text("Fast, about 9 GB").tag(2850) }.disabled(model == "flash")
                 Picker("Speed", selection: $fast) { Text("Accurate").tag(false); Text("Faster, slightly less accurate").tag(true) }.disabled(model == "flash")
                 if changed, engine.state == .ready { HStack { Text("Takes effect when the model starts again.").foregroundStyle(.secondary); Spacer(); Button("Restart Now") { engine.sleep(); changed = false; Task { _ = await engine.wake() } }.disabled(engine.generating) } }
             }

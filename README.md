@@ -17,7 +17,8 @@ Measured on a 16-inch MacBook Pro with an M2 Pro (19-core GPU), 16 GB of memory 
 | Fast mode with more memory | 29 tokens per second | 9 GB |
 
 - A follow-up message starts after about half a second.
-- **Long documents are the weak spot:** reading 2,400 tokens takes about 14 seconds.
+- Reading a document of 2,400 tokens takes about 9 seconds, one of 3,900 tokens about 17.
+- In a chat with 7,000 tokens the speed goes down to about 21 tokens per second. Memory stays at 8 GB.
 - The speed depends on the SSD. Macs with a slower one will be slower.
 
 ## What you need
@@ -53,9 +54,10 @@ The engine is [llama.cpp](https://github.com/ggml-org/llama.cpp) `b13810` with `
 
 1. **Prefer an expert that is already in memory** when the model's router rates it nearly as high as one on the SSD. This changes the output slightly, so its strength was chosen on one text and confirmed on another that was never used for tuning.
 2. **Read experts early.** Mistral's router picks the experts of a layer before the attention of that layer runs, so their reads can start then, without guessing. For the next layer the engine guesses, and more than 9 of 10 of those reads are used.
-3. **Lend memory.** The large buffer for reading prompts becomes expert cache between prompts.
-4. **Faster GPU code** for the 1 to 4 bit formats, the recurrent layers and the router, and less idle time between steps.
-5. **Copy from the conversation** when the model repeats text, which makes editing code faster.
+3. **Overlap reading and computing** for long prompts: the experts of a layer are loaded while the GPU works on the step before them.
+4. **Lend memory.** The large buffer for reading prompts becomes expert cache between prompts.
+5. **Faster GPU code** for the 1 to 4 bit formats, the recurrent layers and the router, and less idle time between steps.
+6. **Copy from the conversation** when the model repeats text, which makes editing code faster.
 
 [docs/LAB-NOTES.md](docs/LAB-NOTES.md) has the measurements, every switch, and the ideas that did not work.
 

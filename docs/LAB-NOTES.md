@@ -12,7 +12,7 @@ Mistral 5 Nano, also published as NemoChonk Nano 95B-A7B Preview, in the [GSQ-RC
 |---|---:|---:|---:|---:|---:|---:|
 | 0 (exact) | | about 200 MB | | | 3.568 | 2.553 |
 | 0.8 | 2500 MiB | 91 MB | 21.9 tok/s | 8.2 GB | -0.8% | +0.1% |
-| **1.2 (default)** | 2500 MiB | 68 MB | **26.0 tok/s** | **8.0 GB** | +1.0% | -0.6% |
+| **1.2 (default)** | 2500 MiB, now 1850 | 68 MB | **26.0 tok/s** | **8.0 GB** | +1.0% | -0.6% |
 | 1.6 (fast mode) | 2500 MiB | 54 MB | 27.6 tok/s | 8.0 GB | +0.9% | +1.1% |
 | 1.6 (fast mode) | 3500 MiB | 45 MB | 29.2 tok/s | 9.0 GB | | |
 | 2.4 (not offered) | 2500 MiB | 35 MB | 28.9 tok/s | 7.8 GB | +6.6% | +5.0% |
@@ -35,7 +35,18 @@ Perplexity on human-written maths, code and questions (5 pieces of 1,024 tokens)
 - Routing preference `d = 0.8` on IQ2_XXS, 359 tokens: KL 0.0026, same top token 98.6%, perplexity x1.009, SSD reads 151 to 59 MB per token.
 - Strict quiz of 22 questions (`tools/quiz`), with thinking and a limit of 4,000 tokens: IQ2_S got 22 right each time, on the first port, after the early loading, and with preference 1.2 (that run has 16 answers from one engine version and 6 from the next). IQ2_XXS got 21. Flash-Next got 20 without thinking and a limit of 1,500, so it is not directly comparable. Twenty-two questions are a check for damage, not a benchmark.
 - A 0.46 GB DFlash2 draft kept the text identical but does not pay: with the current engine 21.5 tok/s at 9.0 GB, while the same memory spent on the expert cache gives 23.4.
-- Prompts on IQ2_S: 2,448 tokens in 14.3 s (25.8 s at first, 18.6 s with blocks of 3,072 tokens), about half of it SSD reads. KL of a block of 360 tokens against single steps of 3: 0.00009.
+- Prompts on IQ2_S, 2,448 tokens (25.8 s at first), with the peak memory of the run:
+
+  | Version | Time | Peak | Fixed cache |
+  |---|---:|---:|---:|
+  | Reads, then computes | 14.0 s | 8.0 GB | 2500 MiB |
+  | Overlap, one expert buffer | 11.3 s | 7.8 GB | 2500 MiB |
+  | Overlap, two buffers | 10.2 s | 8.7 GB | 2500 MiB |
+  | Overlap, two buffers, guessing the next layer | 8.7 s | 8.6 GB | 2500 MiB |
+  | **The same with a smaller fixed cache (default)** | **9.0 s** | **7.9 GB** | 1850 MiB |
+
+  The larger buffer is lent to the expert cache between prompts, so writing stays as fast (26.4 against 26.1 tok/s, side by side). KL of a block of 360 tokens against single steps of 3: 0.00007 (0.00009 without the overlap). 90% of the guessed experts are used.
+- A session of five turns with two documents, up to 7,050 tokens in use: 8.0 GB at the peak and at the end, nothing swapped, 22.5 tok/s at 3,000 tokens and 21 to 22 at 7,000.
 
 ## Results on Qwen3.8-Flash-Next
 
@@ -82,6 +93,7 @@ Qwen4-35B-A3B, GSQ-RCO IQ3_XXS, reached 25.5 tok/s on the three short prompts.
 | `GGML_METAL_HC_FUSE=1`, `GGML_METAL_SSM_CONV_ROWS=1`, `GGML_METAL_GDN_SKIP_PAD=1`, `GGML_METAL_TOPK_CACHE_SIG=1` | Cheaper hyper-connection, convolution, delta-net and router steps. |
 | `LLAMA_SERVER_SHORT_PROMPT=100` | Reads the last 100 or fewer new tokens of a prompt in 7-token pieces through the expert cache. |
 | `GGML_OP_OFFLOAD_MIN_BATCH=8` (upstream option) | Prompt pieces that do not fit the small per-format pools of a mixed build run on the GPU, not the CPU: 31 tokens in 1.65 s instead of 7.7 s. |
+| `LLAMA_MOE_PROMPT_EARLY=1`, `LLAMA_MOE_PROMPT_EARLY_GUESS=1` | Long prompts: reads the experts of a layer while the GPU computes, and guesses those of the next one. `LLAMA_MOE_PROMPT_EARLY_PLACES=1` needs less memory and is slower. |
 | `LLAMA_MOE_PROMPT_AHEAD`, `LLAMA_MOE_PROMPT_PREDICT`, `LLAMA_MOE_CACHE_MAX_BATCH` | Experimental prompt read-ahead, off in the launcher. |
 | `DBG_SKIP_MMA=prefix` | Uses the mat-vec kernels for tensors with this name prefix. |
 | `LLAMA_MOE_CACHE_PROF=1`, `GGML_METAL_PROF=1..3` | Timing output. |

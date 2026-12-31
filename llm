@@ -1,7 +1,7 @@
 #!/bin/bash
 # Local LLM launcher.  ./llm = Mistral 5 Nano (34 GB build)   ./llm small = its 28 GB build, faster   ./llm flash = Qwen3.8-Flash-Next   Ctrl+C stops it.
 # BIAS=x prefers experts already in memory when the router nearly ties. 0 = exact model and slower. Mistral: 1.2 = default, no measurable loss; 1.6 = faster, about 1% higher perplexity. Flash-Next: 0.8.
-# CACHE=MiB sets the memory for streamed experts (Mistral: 2500 takes about 8 GB in all, 3500 about 9 GB and is faster, 1500 about 7 GB and is slower). Check with tools/memwatch.py.
+# CACHE=MiB sets the memory for streamed experts (Mistral: 1850 takes about 8 GB in all, 2850 about 9 GB and is faster, 900 about 7 GB and is slower). Check with tools/memwatch.py.
 D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; PORT="${PORT:-8080}"; 
 case "${1:-mistral}" in flash) B=0.8;; *) B=1.2;; esac
 export GGML_METAL_KEEPALIVE=1 GGML_METAL_CHUNK=60 GGML_METAL_SPIN_US=4000 GGML_METAL_Q2_0_NB10=1 GGML_METAL_Q2_0_HALF=1 GGML_METAL_MMA_HEADROOM=1 GGML_METAL_REORDER_WIDE=1 GGML_METAL_TOPK_CACHE=1 GGML_METAL_MOE_REDUCE_10=1 LLAMA_MOE_CACHE_UNIFIED=1 LLAMA_MOE_CACHE_BORROW=1 LLAMA_MOE_CACHE_DIRECT_IO=1 LLAMA_MOE_CACHE_LOOKAHEAD_READS=2 LLAMA_MOE_CACHE_LOOKAHEAD=10 LLAMA_MOE_CACHE_BIAS="${BIAS:-$B}" LLAMA_MOE_PROMPT_DIRECT=1 LLAMA_MOE_CACHE_WORKER_BUF=1 LLAMA_CPU_COMPUTE_RELEASE=1 LLAMA_DRAFT_RESERVE_BLOCK=1 LLAMA_LAYER_INP_EARLY=1 GGML_OP_OFFLOAD_MIN_BATCH=8 GGML_METAL_IQ_FAST=1 GGML_METAL_IQ_ACT=1 GGML_METAL_TOPK_CACHE_SIG=1 GGML_METAL_HC_FUSE=1 GGML_METAL_SSM_CONV_ROWS=1 GGML_METAL_GDN_SKIP_PAD=1 LLAMA_MOE_CACHE_LEND_GROUPS=1 LLAMA_MOE_CACHE_LEND_NO_CLEAR=1 LLAMA_SERVER_SHORT_PROMPT=100 GGML_METAL_IQ_MMA=1 GGML_METAL_IQ_SHARE=1 GGML_METAL_IQ_PARTS=1 GGML_METAL_EVENT_SYNC=1 LLAMA_ROUTER_BF16=1 GGML_METAL_BIN_FLAT=1 GGML_METAL_HC_PROMPT=1 LLAMA_HC_UPDATE_LAST=1 GGML_METAL_IQ_MM=1 GGML_METAL_GDN_BLOCK=1 LLAMA_GDP_CONV_COLS=1 LLAMA_GDP_STEPS=1 GGML_METAL_BF16_FULL=1 GGML_METAL_ENCODE_AHEAD=1 LLAMA_ONE_OUTPUT=1 LLAMA_GDP_ONE=1 LLAMA_MIN_P_FIRST=1
@@ -10,7 +10,7 @@ case "${1:-mistral}" in
          case "$1" in small) M="$D/models/mistral5-nano-iq2xxs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf";; *) M="$D/models/mistral5-nano-iq2s/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf";; esac
          [ -f "$M" ] || M="$D/models/mistral5-nano-iq2xxs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf"
          [ -f "$M" ] || { echo "No model found. Run ./setup.sh first."; exit 1; }
-         CACHE="${CACHE:-2500}"; UB=3072; export GGML_SCHED_EXPERT_ARENA=1 LLAMA_MOE_CACHE_EARLY=1 LLAMA_MOE_CACHE_EARLY_SKIP=1 LLAMA_MOE_CACHE_EARLY_PHASES=1 LLAMA_MOE_CACHE_EARLY_DEFER=1 GGML_METAL_CHUNK_FIRST=16
+         CACHE="${CACHE:-1850}"; UB=3072; export LLAMA_MOE_PROMPT_EARLY=1 LLAMA_MOE_PROMPT_EARLY_GUESS=1 GGML_SCHED_EXPERT_ARENA=1 LLAMA_MOE_CACHE_EARLY=1 LLAMA_MOE_CACHE_EARLY_SKIP=1 LLAMA_MOE_CACHE_EARLY_PHASES=1 LLAMA_MOE_CACHE_EARLY_DEFER=1 GGML_METAL_CHUNK_FIRST=16
          A=(-m "$M" -a mistral-5-nano --spec-type ngram-simple --spec-ngram-simple-size-n 6 --spec-ngram-simple-size-m 6 --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.005);;
   flash) CACHE="${CACHE:-3000}"; export LLAMA_MOE_CACHE_PROTECT="${PROTECT:-0}"
          A=(-m "$D/models/flash-next-fast/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf" -a flash-next --spec-draft-n-ubatch 256 -md "$D/models/drafts/Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf" --spec-draft-n-max 6 --spec-draft-p-min 0.7 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0);;

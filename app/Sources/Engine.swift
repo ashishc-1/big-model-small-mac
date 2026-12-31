@@ -93,7 +93,7 @@ import Observation
         var env = ProcessInfo.processInfo.environment
         env["NO_OPEN"] = "1"; env["PORT"] = String(port); env["LLAMA_API_KEY"] = key
         if model.id != "flash", d.bool(forKey: "fast") { env["BIAS"] = "1.6" }
-        if model.id != "flash" { env["CACHE"] = String(d.object(forKey: "cache") as? Int ?? 2500) }
+        if model.id != "flash" { env["CACHE"] = String(d.object(forKey: "cache") as? Int ?? 1850) }
         p.environment = env
         FileManager.default.createFile(atPath: Self.log.path, contents: nil)
         let out = try? FileHandle(forWritingTo: Self.log)
