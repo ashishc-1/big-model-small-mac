@@ -24,6 +24,7 @@ What did not hold up:
 - Per-layer strengths. Layers differ a lot in what a swapped expert costs, and a tuned profile beat the uniform setting on the tuning text (KL 0.042 against 0.044 at the same reads). On the held-out text it lost (0.073 against 0.061), so the setting is uniform.
 - A miss budget (the best missing expert is always loaded), protecting the top 3 experts, and a preference on the weights in place of the logits: on the same line of accuracy against reads, or slightly worse.
 - Cache policies that learn from the router scores of all 512 experts: 77 misses per token against 74 today and 44 with perfect knowledge (`tools/cachelab.py`).
+- Loading the next token's experts early, while the SSD is idle at the end of a step (`tools/probedump.cpp`, `tools/probelab.py`). The first six expert layers cause most of the waiting and follow the token itself. A linear predictor from the hidden state before block 39, trained on 20,480 tokens and tested on other text, foresees 19 to 28% of their misses with four reads per layer, and 25 to 36% of those reads are useful. A table from the next token itself, if it were known, gives 20 to 28% and 29 to 56%. Simulations say that about 60 to 75% must be useful to gain anything.
 - Perfect prediction inside a token would end just under 25 tok/s at 91 MB per token, so fewer reads matter more than earlier ones.
 
 Perplexity on human-written maths, code and questions (5 pieces of 1,024 tokens): IQ2_XXS 3.16, IQ2_S **2.79**.
