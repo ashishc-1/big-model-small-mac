@@ -34,7 +34,7 @@ cd localLLMoptimizingTest
 ./setup.sh
 ```
 
-The script builds the engine (about 10 minutes), downloads the model from Hugging Face (it asks first, checks the file, and can be interrupted and continued) and builds the app. It installs nothing outside the folder and needs no administrator password. `./setup.sh small` uses the 28 GB build, which is a little faster and clearly less accurate.
+The script builds the engine (a few minutes), downloads the model from Hugging Face (it asks first, checks the file, and can be interrupted and continued) and builds the app. It installs nothing outside the folder and needs no administrator password. `./setup.sh small` uses the 28 GB build, which is a little faster and clearly less accurate.
 
 Then open **Local LLM.app** in the folder.
 
