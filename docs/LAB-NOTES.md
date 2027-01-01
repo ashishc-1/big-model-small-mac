@@ -38,7 +38,7 @@ Perplexity on human-written maths, code and questions (5 pieces of 1,024 tokens)
 - The new kernels against the old ones: KL 0.00002 at 3 rows, below 0.00001 at 1 row.
 - The lookahead gives the same text as without it on three prompts (routing preference off, temperature 0).
 - Routing preference `d = 0.8` on IQ2_XXS, 359 tokens: KL 0.0026, same top token 98.6%, perplexity x1.009, SSD reads 151 to 59 MB per token.
-- Strict quiz of 22 questions (`tools/quiz`), with thinking and a limit of 4,000 tokens: IQ2_S got 22 right each time, on the first port, after the early loading, and with preference 1.2 (that run has 16 answers from one engine version and 6 from the next). IQ2_XXS got 21. Flash-Next got 20 without thinking and a limit of 1,500, so it is not directly comparable. Twenty-two questions are a check for damage, not a benchmark.
+- Strict quiz of 22 questions (`tools/quiz`), with thinking and a limit of 4,000 tokens: IQ2_S got 22 right each time, on the first port, after the early loading, and with preference 1.2 (that run has 16 answers from one engine version and 6 from the next), and on the engine of 1 January 2027 (28.1 tok/s over 14,126 tokens, nothing swapped). IQ2_XXS got 21. Flash-Next got 20 without thinking and a limit of 1,500, so it is not directly comparable. Twenty-two questions are a check for damage, not a benchmark.
 - A 0.46 GB DFlash2 draft kept the text identical but does not pay: with the current engine 21.5 tok/s at 9.0 GB, while the same memory spent on the expert cache gives 23.4.
 - Prompts on IQ2_S, 2,448 tokens (25.8 s at first), with the peak memory of the run:
 
