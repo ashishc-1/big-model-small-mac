@@ -19,6 +19,10 @@ Mistral 5 Nano, also published as NemoChonk Nano 95B-A7B Preview, in the [GSQ-RC
 
 Rows 1.2 and 1.6 are with the newest engine and `--spec-type ngram-simple` as in the app, 0.8 and 2.4 with the one before it. The first port ran at 16.7 tok/s with 8.0 GB. Both texts are 900 tokens of human-written maths, code and exam questions that change topic often, read in steps of 3 tokens. SSD reads are from the speed runs, except the first row.
 
+Newest engine (1 January 2027), fixed cache 1850 or 2850 MiB, the same five topics, other programs open: preference 1.2 **26.7 tok/s at 8.1 GB**, preference 1.6 with 2850 MiB **30.9 tok/s at 9.0 GB**. In a session with two documents it wrote at 24.5 to 27.0 tok/s with 7,000 tokens in use (20.7 to 21.8 before), at 7.9 GB.
+
+One lesson about memory: a first version of the new attention kernel raised the wired memory by 1.05 GB, although no buffer grew. It indexed arrays of matrices in loops that the compiler did not unroll, which the driver probably backs with stack memory for every possible thread. With unrolled loops the extra memory was gone (7.8 to 7.9 GB with and without the kernel).
+
 What did not hold up:
 
 - Per-layer strengths. Layers differ a lot in what a swapped expert costs, and a tuned profile beat the uniform setting on the tuning text (KL 0.042 against 0.044 at the same reads). On the held-out text it lost (0.073 against 0.061), so the setting is uniform.
@@ -94,6 +98,9 @@ Qwen4-35B-A3B, GSQ-RCO IQ3_XXS, reached 25.5 tok/s on the three short prompts.
 | `GGML_METAL_HC_FUSE=1`, `GGML_METAL_SSM_CONV_ROWS=1`, `GGML_METAL_GDN_SKIP_PAD=1`, `GGML_METAL_TOPK_CACHE_SIG=1` | Cheaper hyper-connection, convolution, delta-net and router steps. |
 | `LLAMA_SERVER_SHORT_PROMPT=100` | Reads the last 100 or fewer new tokens of a prompt in 7-token pieces through the expert cache. |
 | `GGML_OP_OFFLOAD_MIN_BATCH=8` (upstream option) | Prompt pieces that do not fit the small per-format pools of a mixed build run on the GPU, not the CPU: 31 tokens in 1.65 s instead of 7.7 s. |
+| `GGML_METAL_FA_MQA=1` | Attention layers whose heads share one key/value head: all heads in one kernel, which reads and decodes the keys and values once. Matters in long chats. |
+| `LLAMA_MOE_CACHE_EARLY_PART=250` | If the reads of a layer are not done after 250 us, the cached experts are computed first and the missing ones after them. |
+| `LLAMA_GRAPH_KEEP=7` | Keeps the graphs of steps with 2 to 8 tokens, so that switching between drafts and single tokens rebuilds nothing. |
 | `LLAMA_MOE_PROMPT_EARLY=1`, `LLAMA_MOE_PROMPT_EARLY_GUESS=1` | Long prompts: reads the experts of a layer while the GPU computes, and guesses those of the next one. `LLAMA_MOE_PROMPT_EARLY_PLACES=1` needs less memory and is slower. |
 | `LLAMA_MOE_PROMPT_AHEAD`, `LLAMA_MOE_PROMPT_PREDICT`, `LLAMA_MOE_CACHE_MAX_BATCH` | Experimental prompt read-ahead, off in the launcher. |
 | `DBG_SKIP_MMA=prefix` | Uses the mat-vec kernels for tensors with this name prefix. |

@@ -10,7 +10,7 @@ case "${1:-mistral}" in
          case "$1" in small) M="$D/models/mistral5-nano-iq2xxs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf";; *) M="$D/models/mistral5-nano-iq2s/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf";; esac
          [ -f "$M" ] || M="$D/models/mistral5-nano-iq2xxs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf"
          [ -f "$M" ] || { echo "No model found. Run ./setup.sh first."; exit 1; }
-         CACHE="${CACHE:-1850}"; UB=3072; export LLAMA_MOE_PROMPT_EARLY=1 LLAMA_MOE_PROMPT_EARLY_GUESS=1 GGML_SCHED_EXPERT_ARENA=1 LLAMA_MOE_CACHE_EARLY=1 LLAMA_MOE_CACHE_EARLY_SKIP=1 LLAMA_MOE_CACHE_EARLY_PHASES=1 LLAMA_MOE_CACHE_EARLY_DEFER=1 GGML_METAL_CHUNK_FIRST=16
+         CACHE="${CACHE:-1850}"; UB=3072; export LLAMA_MOE_PROMPT_EARLY=1 LLAMA_MOE_PROMPT_EARLY_GUESS=1 GGML_METAL_FA_MQA=1 LLAMA_MOE_CACHE_EARLY_PART=250 LLAMA_GRAPH_KEEP=7 GGML_SCHED_EXPERT_ARENA=1 LLAMA_MOE_CACHE_EARLY=1 LLAMA_MOE_CACHE_EARLY_SKIP=1 LLAMA_MOE_CACHE_EARLY_PHASES=1 LLAMA_MOE_CACHE_EARLY_DEFER=1 GGML_METAL_CHUNK_FIRST=16
          A=(-m "$M" -a mistral-5-nano --spec-type ngram-simple --spec-ngram-simple-size-n 6 --spec-ngram-simple-size-m 6 --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.005);;
   flash) CACHE="${CACHE:-3000}"; export LLAMA_MOE_CACHE_PROTECT="${PROTECT:-0}"
          A=(-m "$D/models/flash-next-fast/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf" -a flash-next --spec-draft-n-ubatch 256 -md "$D/models/drafts/Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf" --spec-draft-n-max 6 --spec-draft-p-min 0.7 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0);;

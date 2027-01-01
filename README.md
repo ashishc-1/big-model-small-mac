@@ -1,6 +1,6 @@
 # Local LLM: a 95B model on a 16 GB Mac
 
-This runs **Mistral 5 Nano (95 billion parameters, a 34 GB file) on a 16 GB MacBook Pro at about 26 tokens per second, using about 8 GB of memory.** It comes with a small native Mac app. Nothing you type leaves the Mac.
+This runs **Mistral 5 Nano (95 billion parameters, a 34 GB file) on a 16 GB MacBook Pro at about 27 tokens per second, using about 8 GB of memory.** It comes with a small native Mac app. Nothing you type leaves the Mac.
 
 It works because a mixture-of-experts model uses only a small part of itself for each token. The parts that are always needed stay in memory. The others, the experts, are read from the SSD when they are needed, as far as possible while the GPU is busy with something else.
 
@@ -12,13 +12,12 @@ Measured on a 16-inch MacBook Pro with an M2 Pro (19-core GPU), 16 GB of memory 
 
 | | Speed | Peak memory |
 |---|---:|---:|
-| Default | 26 tokens per second | 8 GB |
-| Fast mode, about 1% higher perplexity | 28 tokens per second | 8 GB |
-| Fast mode with more memory | 29 tokens per second | 9 GB |
+| Default | 27 tokens per second | 8 GB |
+| Fast mode with more memory, about 1% higher perplexity | 31 tokens per second | 9 GB |
 
 - A follow-up message starts after about half a second.
 - Reading a document of 2,400 tokens takes about 9 seconds, one of 3,900 tokens about 17.
-- In a chat with 7,000 tokens the speed goes down to about 21 tokens per second. Memory stays at 8 GB.
+- In a chat with 7,000 tokens the speed is still 24 to 27 tokens per second, and memory stays at 8 GB.
 - The speed depends on the SSD. Macs with a slower one will be slower.
 
 ## What you need
