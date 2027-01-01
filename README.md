@@ -78,8 +78,11 @@ Like every language model, it makes mistakes and invents facts. Check what matte
 
 ## Thanks and licenses
 
-- [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), which this patch builds on.
-- [ISTA-DASLab](https://huggingface.co/ISTA-DASLab) for the compressed models, and Mistral AI for Mistral 5 Nano. The weights are not part of this repository. They come under the [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md).
+This project is under the [MIT license](LICENSE). The parts below belong to others:
+
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) ([MIT](licenses/llama.cpp-MIT.txt)). `moe-streaming-metal.patch` changes it and contains parts of it.
+- [IFEval](https://github.com/google-research/google-research/tree/master/instruction_following_eval) by Google Research ([Apache 2.0](licenses/google-research-ifeval-Apache-2.0.txt)). `tools/suite/ifeval_checks.py` is a changed version of its checks.
+- [ISTA-DASLab](https://huggingface.co/ISTA-DASLab) for the compressed models, and Mistral AI for Mistral 5 Nano. The weights are not part of this repository. They come under the [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md), which is close to MIT, but asks for a separate agreement if you offer the model to others as a service or your company earns more than 1 billion dollars a year.
 - [MoEShift](https://github.com/davide-troiani/moeshift) (MIT) and [oMLX](https://github.com/jundot/omlx) (Apache-2.0), whose public notes on the same problem were worth reading.
 
 Built by one person together with Claude (Anthropic).
