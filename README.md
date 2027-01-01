@@ -29,8 +29,8 @@ Measured on a 16-inch MacBook Pro with an M2 Pro (19-core GPU), 16 GB of memory 
 ## Set it up
 
 ```bash
-git clone https://github.com/ashishc-1/localLLMoptimizingTest
-cd localLLMoptimizingTest
+git clone https://github.com/ashishc-1/big-model-small-mac
+cd big-model-small-mac
 ./setup.sh
 ```
 
