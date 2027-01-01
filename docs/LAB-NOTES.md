@@ -25,6 +25,19 @@ One lesson about memory: a first version of the new attention kernel raised the 
 
 `tools/suite`, quick tier, 1 January 2027, default settings, thinking on, temperature 1.0, min_p 0.005, output limits of 6,768 to 7,536 tokens: GSM8K 20 of 20, HumanEval 14 of 14, IFEval 8 of 8 (20 of its 25 instruction types are implemented), MMLU-Pro 11 of 14 (two wrong, one without an answer at the limit). 53 of 56 in all, 95% interval 85.4 to 98.2%, 27.3 tok/s, 32 minutes.
 
+Comparison with unpatched llama.cpp `b13810` (1 January 2027, `tools/klcheck.cpp`, one token per step, 3,000 tokens of the held-out text, of which the first 900 had been used before to confirm settings; intervals from blocks of 50 tokens):
+
+| | Tokens | KL, mean | KL, median | Same top token | Perplexity | 95% interval |
+|---|---:|---:|---:|---:|---:|---:|
+| Preference off | 1,000 | 0.0002 | 0.0000 | 99.6% | -0.01% | -0.14 to +0.13% |
+| 1.2, 1850 MiB (default) | 3,000 | 0.032 | 0.0042 | 95.1% | +0.47% | -0.58 to +1.70% |
+| the same, only the 2,100 tokens never used before | 2,100 | 0.026 | 0.0039 | | +0.90% | -0.34 to +2.36% |
+| 1.6, 2850 MiB (fast mode) | 3,000 | 0.040 | 0.0057 | 94.3% | +0.69% | -0.57 to +2.03% |
+| the same, only the 2,100 tokens never used before | 2,100 | 0.034 | 0.0055 | | +1.16% | -0.21 to +2.69% |
+| Unpatched llama.cpp, experts on the CPU instead of the GPU | 200 | 0.0025 | 0.0006 | 97.0% | -0.36% | -1.84 to +0.66% |
+
+With the preference off, the patch is ten times closer to unpatched llama.cpp on the GPU than llama.cpp's own CPU path is. The preference changes the output by more than rounding does. Its cost in perplexity cannot be told from zero with this much text, and is below about 2.7% even at the upper end.
+
 What did not hold up:
 
 - Per-layer strengths. Layers differ a lot in what a swapped expert costs, and a tuned profile beat the uniform setting on the tuning text (KL 0.042 against 0.044 at the same reads). On the held-out text it lost (0.073 against 0.061), so the setting is uniform.

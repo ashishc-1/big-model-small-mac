@@ -62,7 +62,17 @@ The engine is [llama.cpp](https://github.com/ggml-org/llama.cpp) `b13810` with `
 
 ## How good are the answers?
 
-The model is a strongly compressed version (about 2.75 bits per weight) made by [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF), who report 98.7% of the original's score over five benchmarks. This project adds its own small change on top (point 1 above): on 900 tokens of held-out text the perplexity of the default setting was 0.6% lower (better) than without it, on the tuning text 1.0% higher. A small sample of well-known tests, run on this Mac with the default settings (56 questions, random but fixed choice, strict grading, code run in a sandbox):
+The model is a strongly compressed version (about 2.75 bits per weight) made by [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF), who report 98.7% of the original's score over five benchmarks. This project adds its own small change on top (point 1 above). Compared with unpatched llama.cpp, token by token, on text that was not used for tuning:
+
+| | Perplexity (lower is better) | 95% interval | Same most likely token | Tokens |
+|---|---:|---:|---:|---:|
+| Point 1 switched off | -0.01% | -0.14 to +0.13% | 99.6% | 1,000 |
+| Default | +0.5% | -0.6 to +1.7% | 95.1% | 3,000 |
+| Fast mode | +0.7% | -0.6 to +2.0% | 94.3% | 3,000 |
+
+So reading experts from the SSD costs no measurable accuracy, and preferring experts that are in memory costs little or nothing. This says how closely the output follows the unchanged model, it is not a comparison of test scores.
+
+A small sample of well-known tests, run on this Mac with the default settings (56 questions, random but fixed choice, strict grading, code run in a sandbox):
 
 | Test | Right |
 |---|---:|
