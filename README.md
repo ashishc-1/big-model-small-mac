@@ -62,7 +62,17 @@ The engine is [llama.cpp](https://github.com/ggml-org/llama.cpp) `b13810` with `
 
 ## How good are the answers?
 
-The model is a strongly compressed version (about 2.75 bits per weight) made by [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF), who report 98.7% of the original's score over five benchmarks. This project adds its own small change on top (point 1 above): on 900 tokens of held-out text the perplexity of the default setting was 0.6% lower (better) than without it, on the tuning text 1.0% higher. A strict quiz of 22 questions was answered without a mistake. No standard benchmark has been run on this Mac yet.
+The model is a strongly compressed version (about 2.75 bits per weight) made by [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF), who report 98.7% of the original's score over five benchmarks. This project adds its own small change on top (point 1 above): on 900 tokens of held-out text the perplexity of the default setting was 0.6% lower (better) than without it, on the tuning text 1.0% higher. A small sample of well-known tests, run on this Mac with the default settings (56 questions, random but fixed choice, strict grading, code run in a sandbox):
+
+| Test | Right |
+|---|---:|
+| GSM8K, school maths | 20 of 20 |
+| HumanEval, Python functions | 14 of 14 |
+| IFEval, following instructions (a reduced version) | 8 of 8 |
+| MMLU-Pro, expert knowledge with up to 10 choices | 11 of 14 |
+| Together | 53 of 56 |
+
+An answer took 836 tokens on average with the thinking included, at 27.3 tokens per second. This sample is too small for a ranking: with 56 questions the true score could be anywhere from about 85 to 98%. The tests are public, so the model may have seen some of the questions in training. Scores from other sources use other settings and are not comparable.
 
 Like every language model, it makes mistakes and invents facts. Check what matters.
 

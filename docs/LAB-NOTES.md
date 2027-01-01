@@ -23,6 +23,8 @@ Newest engine (1 January 2027), fixed cache 1850 or 2850 MiB, the same five topi
 
 One lesson about memory: a first version of the new attention kernel raised the wired memory by 1.05 GB, although no buffer grew. It indexed arrays of matrices in loops that the compiler did not unroll, which the driver probably backs with stack memory for every possible thread. With unrolled loops the extra memory was gone (7.8 to 7.9 GB with and without the kernel).
 
+`tools/suite`, quick tier, 1 January 2027, default settings, thinking on, temperature 1.0, min_p 0.005, output limits of 6,768 to 7,536 tokens: GSM8K 20 of 20, HumanEval 14 of 14, IFEval 8 of 8 (20 of its 25 instruction types are implemented), MMLU-Pro 11 of 14 (two wrong, one without an answer at the limit). 53 of 56 in all, 95% interval 85.4 to 98.2%, 27.3 tok/s, 32 minutes.
+
 What did not hold up:
 
 - Per-layer strengths. Layers differ a lot in what a swapped expert costs, and a tuned profile beat the uniform setting on the tuning text (KL 0.042 against 0.044 at the same reads). On the held-out text it lost (0.073 against 0.061), so the setting is uniform.
@@ -144,7 +146,7 @@ llama.cpp's CPU share for cache misses (page faults), and caches above about 7 G
 | `tools/klcheck.cpp` | Quality cost of a setting against saved reference logits |
 | `tools/longbench.py`, `tools/memwatch.py`, `tools/sametext.py`, `tools/edgetest.py` | Speed and memory over several topics, same text with a switch on and off, many prompt sizes |
 | `tools/routerdump.cpp`, `tools/cachelab.py` | Records router scores and replays cache policies on them |
-| `tools/quiz`, `tools/suite` | A strict quiz, and an offline suite of GSM8K, MMLU-Pro, HumanEval and IFEval (not run yet, the test data is not included) |
+| `tools/quiz`, `tools/suite` | A strict quiz, and an offline suite of GSM8K, MMLU-Pro, HumanEval and IFEval (the test data is not included) |
 | `tools/simcache.py`, `tools/trace.cpp` | Expert routing traces and cache simulation |
 | `tools/klsplit.py`, `tools/klrow.py` | Quality on the answers only, and SSD reads per token, from the logs |
 | `tools/stepcost.cpp`, `tools/mmbench.cpp`, `tools/idbench.cpp` | GPU cost of a step, of single matrix products and of expert products |
