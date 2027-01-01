@@ -45,7 +45,7 @@ struct ModelStatus: View {
     @Environment(Store.self) private var store
     private var line: String {
         switch engine.state {
-        case .asleep: "Off, using no memory"
+        case .asleep: engine.installed || Engine.packaged == nil ? "Off, using no memory" : "Not downloaded yet"
         case .loading: "Starting, about 10 seconds"
         case .ready: (engine.generating ? "Writing" : "Ready") + (engine.memoryGB > 0.5 ? String(format: " · up to %.1f GB", engine.memoryGB) : "")
         case .failed(let why): why
@@ -65,7 +65,7 @@ struct ModelStatus: View {
             Button {
                 if running { store.stop(); engine.sleep() } else { Task { _ = await engine.wake() } }
             } label: { Label(running ? "Shut Down" : "Start", systemImage: "power").frame(maxWidth: .infinity) }
-                .controlSize(.large).modifier(StartStyle(running: running))
+                .controlSize(.large).modifier(StartStyle(running: running)).disabled(!engine.installed && Engine.packaged != nil)
                 .help(running ? "Stops the model and frees its memory (⇧⌘R)" : "Loads the model so that it is ready to answer (⌘R)")
         }
         .frame(maxWidth: .infinity, alignment: .leading)

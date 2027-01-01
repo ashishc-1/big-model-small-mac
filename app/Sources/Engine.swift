@@ -7,13 +7,14 @@ import Observation
 
     struct Model: Identifiable, Hashable { let id, name, detail, file: String }
     static let models = [
-        Model(id: "mistral", name: "Mistral 5 Nano", detail: "Best answers", file: "models/mistral5-nano-iq2s/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf"),
-        Model(id: "small", name: "Mistral 5 Nano, small", detail: "Lighter build", file: "models/mistral5-nano-iq2xxs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf"),
-        Model(id: "flash", name: "Qwen3.8 Flash-Next", detail: "Knows more facts, makes more up", file: "models/flash-next-fast/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"),
+        Model(id: "mistral", name: "Mistral 5 Nano", detail: "Best answers", file: "mistral5-nano-iq2s/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf"),
+        Model(id: "small", name: "Mistral 5 Nano, small", detail: "Lighter build", file: "mistral5-nano-iq2xxs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf"),
+        Model(id: "flash", name: "Qwen3.8 Flash-Next", detail: "Knows more facts, makes more up", file: "flash-next-fast/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"),
     ]
 
     private(set) var state = State.asleep
     private(set) var memoryGB = 0.0
+    private(set) var installed = !Engine.available.isEmpty
     var generating = false { didSet { touch() } }
 
     @ObservationIgnored private var process: Process?
@@ -28,16 +29,41 @@ import Observation
 
     static let log = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/LocalLLM.log")
 
-    /// The project folder with the launcher, the engine and the models.
+    /// The downloaded app has the engine inside. The one that build.sh makes uses the project folder.
+    static let packaged: URL? = {
+        guard let r = Bundle.main.resourceURL, let f = Bundle.main.privateFrameworksURL,
+              FileManager.default.fileExists(atPath: r.appendingPathComponent("llm").path), FileManager.default.isExecutableFile(atPath: f.appendingPathComponent("llama-server").path) else { return nil }
+        return r
+    }()
+    /// The folder with the launcher.
     static var root: URL? {
+        if let packaged { return packaged }
         let d = UserDefaults.standard
         for p in [d.string(forKey: "root"), Bundle.main.object(forInfoDictionaryKey: "LLMRoot") as? String].compactMap({ $0 })
         where FileManager.default.isExecutableFile(atPath: p + "/llm") { return URL(fileURLWithPath: p) }
         return nil
     }
     static var available: [Model] {
-        guard let r = root else { return [] }
-        return models.filter { FileManager.default.fileExists(atPath: r.appendingPathComponent($0.file).path) }
+        guard let m = modelsFolder else { return [] }
+        return models.filter { FileManager.default.fileExists(atPath: m.appendingPathComponent($0.file).path) }
+    }
+    static var modelsFolder: URL? {
+        guard packaged != nil else { return root?.appendingPathComponent("models") }
+        if let p = UserDefaults.standard.string(forKey: "models"), !p.isEmpty { return URL(fileURLWithPath: p) }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("LocalLLM/models")
+    }
+    /// What the downloaded app fetches. The address names one fixed version of the file.
+    static var download: Downloader.Item {
+        let f = models[0].file, name = (f as NSString).lastPathComponent
+        return .init(url: URL(string: "https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/e91443894077fb5c48c426c242fe05e277bf9137/\(name)")!,
+                     bytes: 34_051_706_464, sha256: "b069ce9b8cccaf8d7fd03c632e9558d175b5d6b530da5990813cab950755816d", to: (modelsFolder ?? URL(fileURLWithPath: "/")).appendingPathComponent(f))
+    }
+    func refresh() { installed = !Self.available.isEmpty }
+    /// Deletes the downloaded model, also an unfinished one.
+    func deleteModel() {
+        sleep(); let i = Self.download
+        for u in [i.to, i.part] { try? FileManager.default.removeItem(at: u) }
+        refresh()
     }
     var model: Model {
         let id = UserDefaults.standard.string(forKey: "model") ?? "mistral"
@@ -82,16 +108,17 @@ import Observation
 
     private func load() async -> Bool {
         guard let root = Self.root else { state = .failed("The folder with the model was not found. Choose it in Settings."); return false }
-        guard !Self.available.isEmpty else { state = .failed("No model file was found in \(root.lastPathComponent)/models."); return false }
+        refresh(); guard installed else { state = Self.packaged == nil ? .failed("No model file was found in \(root.lastPathComponent)/models.") : .asleep; return false }
         stopProcess()
         state = .loading; idleWired = noteIdle(); port = Self.freePort(); key = UUID().uuidString
         let d = UserDefaults.standard, p = Process(), pipe = Pipe()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
         // the server ends with this app, also after a crash: `cat` returns when the pipe closes
-        p.arguments = ["-c", #"exec 3<&0; ./llm "$0" </dev/null & S=$!; (cat <&3 >/dev/null; kill $S 2>/dev/null) & W=$!; trap 'kill $S $W 2>/dev/null' TERM INT; wait $S; R=$?; kill $W 2>/dev/null; pkill -P $W 2>/dev/null; exit $R"#, model.id]
+        p.arguments = ["-c", #"exec 3<&0; /bin/bash ./llm "$0" </dev/null & S=$!; (cat <&3 >/dev/null; kill $S 2>/dev/null) & W=$!; trap 'kill $S $W 2>/dev/null' TERM INT; wait $S; R=$?; kill $W 2>/dev/null; pkill -P $W 2>/dev/null; exit $R"#, model.id]
         p.currentDirectoryURL = root
         var env = ProcessInfo.processInfo.environment
         env["NO_OPEN"] = "1"; env["PORT"] = String(port); env["LLAMA_API_KEY"] = key
+        if Self.packaged != nil, let m = Self.modelsFolder { env["LLM_MODELS"] = m.path; env["LLM_ENGINE"] = Bundle.main.privateFrameworksURL?.path }
         if model.id != "flash", d.bool(forKey: "fast") { env["BIAS"] = "1.6" }
         if model.id != "flash" { env["CACHE"] = String(d.object(forKey: "cache") as? Int ?? 1850) }
         p.environment = env

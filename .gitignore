@@ -8,3 +8,4 @@ __pycache__/
 tools/suite/data/
 tools/suite/results/
 Local LLM.app/
+release/

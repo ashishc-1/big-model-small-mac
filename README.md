@@ -2,6 +2,8 @@
 
 This runs **Mistral 5 Nano (95 billion parameters, a 34 GB file) on a 16 GB MacBook Pro at about 27 tokens per second, using about 8 GB of memory.** It comes with a small native Mac app. Nothing you type leaves the Mac.
 
+![The app, with a question about coffee answered at 26.8 tokens per second](docs/app.jpg)
+
 It works because a mixture-of-experts model uses only a small part of itself for each token. The parts that are always needed stay in memory. The others, the experts, are read from the SSD when they are needed, as far as possible while the GPU is busy with something else.
 
 **Status: experimental.** It was built and measured on a single Mac. If you try it on another one, please open an issue with your numbers, good or bad.
