@@ -22,33 +22,29 @@ Measured on a 16-inch MacBook Pro with an M2 Pro (19-core GPU), 16 GB of memory 
 - In a chat with 7,000 tokens the speed is still 24 to 27 tokens per second, and memory stays at 8 GB.
 - The speed depends on the SSD. Macs with a slower one will be slower.
 
-## Try it without the Terminal
+## Set it up
 
-You need a Mac with Apple Silicon (M1 or newer), at least 16 GB of memory, macOS 15 or newer, and 39 GB of free disk space. Only an M2 Pro has been tested.
+You need a Mac with Apple Silicon (M1 or newer), at least 16 GB of memory, macOS 15 or newer, and about 47 GB of free disk space. Only an M2 Pro has been tested.
 
-1. **[Download Local LLM](https://github.com/ashishc-1/big-model-small-mac/releases/latest)** (the zip file under "Assets", 8 MB), open the zip, and move the app to your Applications folder.
-2. Open it. macOS says that it cannot check the app, because it does not come from a registered Apple developer. Click Done, then go to **System Settings > Privacy & Security**, scroll down, and click **Open Anyway**. This is needed once.
-3. Click **Download Model**. It is 34 GB, can be paused, and continues after a restart. The model starts by itself when it is complete.
+1. Open the Terminal app and install Apple's free command line tools. If they are already there, it says so.
 
-To get rid of it, delete the model in the app's settings, then move the app to the Trash.
+   ```bash
+   xcode-select --install
+   ```
 
-## Build it yourself
+2. When that is done, paste this. It asks before it downloads the 34 GB model.
 
-You need:
+   ```bash
+   git clone https://github.com/ashishc-1/big-model-small-mac && cd big-model-small-mac && ./setup.sh
+   ```
 
-- A Mac with Apple Silicon and at least 16 GB of memory, macOS 15 or newer.
-- About 47 GB of free disk space (41 GB for the smaller build).
-- Apple's command line tools: `xcode-select --install`
+3. Open **Local LLM.app** in the new `big-model-small-mac` folder in your home folder. You can move the app to Applications, but leave the folder where it is, because the engine and the model are in it.
 
-```bash
-git clone https://github.com/ashishc-1/big-model-small-mac
-cd big-model-small-mac
-./setup.sh
-```
+The script builds the engine (a few minutes) and the app (about a minute) on your Mac, and checks the model file. If the download is interrupted, run `./setup.sh` again in that folder and it continues. Nothing is installed outside the folder, and no administrator password is needed. `./setup.sh small` uses a 28 GB build of the model, which is a little faster and clearly less accurate.
 
-The script builds the engine (a few minutes), downloads the model from Hugging Face (it asks first, checks the file, and can be interrupted and continued) and builds the app. It installs nothing outside the folder and needs no administrator password. `./setup.sh small` uses the 28 GB build, which is a little faster and clearly less accurate.
+There is no finished app to download: macOS warns about apps from the internet whose developer is not registered with Apple. What you build yourself opens without that warning.
 
-Then open **Local LLM.app** in the folder. `app/release.sh VERSION` builds the version for download.
+To get rid of everything, delete the folder, the app, and your chats in `~/Library/Application Support/LocalLLM`.
 
 ## The app
 
