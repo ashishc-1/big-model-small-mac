@@ -8,6 +8,7 @@ export GGML_METAL_KEEPALIVE=1 GGML_METAL_CHUNK=60 GGML_METAL_SPIN_US=4000 GGML_M
 case "${1:-mistral}" in
   mistral|small)
          case "$1" in small) M="$MODELS/mistral5-nano-iq2xxs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf";; *) M="$MODELS/mistral5-nano-iq2s/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf";; esac
+         [ -f "$M" ] || M="$MODELS/${M##*/}" # the file can also be directly in the model folder
          [ -f "$M" ] || M="$MODELS/mistral5-nano-iq2xxs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf"
          [ -f "$M" ] || { echo "No model found. Run ./setup.sh first."; exit 1; }
          CACHE="${CACHE:-1850}"; UB=3072; export LLAMA_MOE_PROMPT_EARLY=1 LLAMA_MOE_PROMPT_EARLY_GUESS=1 GGML_METAL_FA_MQA=1 LLAMA_MOE_CACHE_EARLY_PART=250 LLAMA_GRAPH_KEEP=7 GGML_SCHED_EXPERT_ARENA=1 LLAMA_MOE_CACHE_EARLY=1 LLAMA_MOE_CACHE_EARLY_SKIP=1 LLAMA_MOE_CACHE_EARLY_PHASES=1 LLAMA_MOE_CACHE_EARLY_DEFER=1 GGML_METAL_CHUNK_FIRST=16

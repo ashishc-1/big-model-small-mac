@@ -69,8 +69,10 @@ struct SettingsView: View {
             if Engine.packaged != nil {
                 Section {
                     LabeledContent("Model folder") { HStack { Text(models.isEmpty ? "In your Library folder" : models).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle); Button("Choose…") { picking = true }.disabled(busy); Button("Show") { if let m = Engine.modelsFolder { try? FileManager.default.createDirectory(at: m, withIntermediateDirectories: true); NSWorkspace.shared.open(m) } } } }
+                    if !owns { LabeledContent("This model was already on your Mac") { Button("Stop Using It") { engine.forgetFolder(); loader.look(Engine.download) }.disabled(busy).help("The file stays where it is.") } } else {
                     LabeledContent("Downloaded model") { Button("Delete…", role: .destructive) { deleting = true }.disabled(busy || !engine.installed && loader.have == 0) }
                         .confirmationDialog("Delete the downloaded model?", isPresented: $deleting) { Button("Delete Model", role: .destructive) { engine.deleteModel(); loader.look(Engine.download) } } message: { Text("This frees up to 34 GB. Your chats stay. To use the app again, you download the model again.") }
+                    }
                 }
             } else { Section { LabeledContent("Model folder") { HStack { Text(Engine.root?.path(percentEncoded: false) ?? "Not found").foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle); Button("Choose…") { picking = true } } } } }
         }
@@ -78,8 +80,9 @@ struct SettingsView: View {
         .onChange(of: model) { changed = true }.onChange(of: cache) { changed = true }.onChange(of: fast) { changed = true }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { if case .success(let u) = $0 {
             let p = u.path(percentEncoded: false).replacingOccurrences(of: "/$", with: "", options: .regularExpression)
-            if Engine.packaged == nil { root = p } else { engine.sleep(); models = p; engine.refresh(); loader.look(Engine.download) }
+            if Engine.packaged == nil { root = p } else { if engine.use(u) != nil { engine.sleep(); models = p; engine.refresh() }; loader.look(Engine.download) } // without a model in it, it is where the download goes
         } }
     }
+    private var owns: Bool { _ = (models, engine.installed); return Engine.ownsModel }
     private var busy: Bool { loader.state == .running || loader.state == .checking || engine.state == .loading || engine.generating }
 }

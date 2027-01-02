@@ -44,8 +44,12 @@ import Observation
         return nil
     }
     static var available: [Model] {
-        guard let m = modelsFolder else { return [] }
-        return models.filter { FileManager.default.fileExists(atPath: m.appendingPathComponent($0.file).path) }
+        guard let d = modelsFolder else { return [] }
+        return models.filter { file($0, in: d) != nil }
+    }
+    /// A model's file: in its own folder, or directly in the chosen one, as when somebody already had it.
+    static func file(_ m: Model, in d: URL) -> URL? {
+        [m.file, (m.file as NSString).lastPathComponent].map { d.appendingPathComponent($0) }.first { FileManager.default.fileExists(atPath: $0.path) }
     }
     static var modelsFolder: URL? {
         guard packaged != nil else { return root?.appendingPathComponent("models") }
@@ -59,8 +63,28 @@ import Observation
                      bytes: 34_051_706_464, sha256: "b069ce9b8cccaf8d7fd03c632e9558d175b5d6b530da5990813cab950755816d", to: (modelsFolder ?? URL(fileURLWithPath: "/")).appendingPathComponent(f))
     }
     func refresh() { installed = !Self.available.isEmpty }
+    /// Uses a model that is already on this Mac. Takes the folder or the file, and says what is wrong if that does not work.
+    func use(_ picked: URL) -> String? {
+        let d = picked.pathExtension.lowercased() == "gguf" ? picked.deletingLastPathComponent() : picked, name = (Self.models[0].file as NSString).lastPathComponent
+        for c in [d, d.appendingPathComponent("models")] {
+            guard Self.models.contains(where: { Self.file($0, in: c) != nil }) else { continue }
+            if let f = Self.file(Self.models[0], in: c) { let n = Downloader.size(f); guard n == Self.download.bytes else { return "That file is not complete: it has \(Downloader.gb(n)) of \(Downloader.gb(Self.download.bytes))." } }
+            sleep(); UserDefaults.standard.set(c.path, forKey: "models"); refresh(); return nil
+        }
+        return "The model is not in “\(d.lastPathComponent)”. Choose the folder with the file \(name)."
+    }
+    /// The app deletes only what it has downloaded itself.
+    static var ownsModel: Bool {
+        let d = UserDefaults.standard
+        guard let p = d.string(forKey: "models"), !p.isEmpty else { return true }
+        return d.string(forKey: "downloadedTo") == p || available.isEmpty
+    }
+    func downloaded() { UserDefaults.standard.set(Self.modelsFolder?.path, forKey: "downloadedTo"); refresh() }
+    /// Goes back to the app's own folder. The file stays where it is.
+    func forgetFolder() { sleep(); UserDefaults.standard.removeObject(forKey: "models"); refresh() }
     /// Deletes the downloaded model, also an unfinished one.
     func deleteModel() {
+        guard Self.ownsModel else { return }
         sleep(); let i = Self.download
         for u in [i.to, i.part] { try? FileManager.default.removeItem(at: u) }
         refresh()

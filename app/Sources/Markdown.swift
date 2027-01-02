@@ -115,13 +115,52 @@ struct BlockView: View, Equatable {
                 }
             }
         case .table(let rows):
-            ScrollView(.horizontal, showsIndicators: false) {
-                Grid(alignment: .topLeading, horizontalSpacing: 20, verticalSpacing: 8) {
-                    ForEach(Array(rows.enumerated()), id: \.offset) { n, r in
-                        GridRow { ForEach(Array(r.enumerated()), id: \.offset) { _, c in Text(inline(c)).fontWeight(n == 0 ? .semibold : .regular).frame(maxWidth: 280, alignment: .leading) } }
-                        if n == 0 { Divider() }
-                    }
-                }.padding(.vertical, 2)
+            TableView(rows: rows)
+        }
+    }
+}
+
+/// A table whose long cells wrap. It scrolls sideways only when the columns would get too narrow.
+struct TableView: View {
+    let rows: [[String]]
+    @State private var width: CGFloat = 660
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            Columns(count: rows[0].count, width: width) {
+                ForEach(Array(rows.joined().enumerated()), id: \.offset) { n, c in Text(inline(c)).fontWeight(n < rows[0].count ? .semibold : .regular).lineSpacing(2) }
+                Rectangle().fill(.separator)
+            }.padding(.vertical, 2)
+        }.onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+    }
+
+    /// Places the cells row by row. The last view is the line under the first row.
+    private struct Columns: Layout {
+        let count: Int, width: CGFloat
+        private let gap: CGFloat = 20, space: CGFloat = 9, least: CGFloat = 110
+
+        private func measure(_ v: Subviews) -> (widths: [CGFloat], heights: [CGFloat]) {
+            let cells = v.count - 1; var w = [CGFloat](repeating: 0, count: count)
+            for i in 0..<cells { w[i % count] = max(w[i % count], v[i].sizeThatFits(.unspecified).width.rounded(.up)) }
+            // the widest columns give way first
+            let room = width - gap * CGFloat(count - 1)
+            if w.reduce(0, +) > room {
+                var left = room, n = CGFloat(count), cap = least
+                for x in w.sorted() { if x <= left / n { left -= x; n -= 1 } else { cap = max(least, (left / n).rounded(.down)); break } }
+                w = w.map { min($0, cap) }
+            }
+            let h = stride(from: 0, to: cells, by: count).map { r in (0..<count).map { v[r + $0].sizeThatFits(.init(width: w[$0], height: nil)).height }.max()! }
+            return (w, h)
+        }
+        func sizeThatFits(proposal: ProposedViewSize, subviews v: Subviews, cache: inout ()) -> CGSize {
+            let m = measure(v); return .init(width: m.widths.reduce(0, +) + gap * CGFloat(count - 1), height: m.heights.reduce(0, +) + space * (CGFloat(m.heights.count) - 0.5))
+        }
+        func placeSubviews(in b: CGRect, proposal: ProposedViewSize, subviews v: Subviews, cache: inout ()) {
+            let m = measure(v); var y = b.minY
+            for (r, h) in m.heights.enumerated() {
+                var x = b.minX
+                for c in 0..<count { v[r * count + c].place(at: .init(x: x, y: y), proposal: .init(width: m.widths[c], height: h)); x += m.widths[c] + gap }
+                y += h + space
+                if r == 0 { v[v.count - 1].place(at: .init(x: b.minX, y: y - space / 2), proposal: .init(width: b.width, height: 1)); y += space / 2 }
             }
         }
     }

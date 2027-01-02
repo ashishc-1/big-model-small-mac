@@ -1,10 +1,13 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Shown until a model is there: one button that fetches it.
 struct SetupView: View {
     @Environment(Engine.self) private var engine
     @Environment(Downloader.self) private var loader
-    private let item = Engine.download
+    @State private var picking = false
+    @State private var wrong: String?
+    private var item: Downloader.Item { Engine.download }
     private var ram: Int { Int((Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824).rounded()) }
 
     var body: some View {
@@ -24,7 +27,11 @@ struct SetupView: View {
     }
 
     private var size: String { "\(Int((Double(item.bytes) / 1e9).rounded())) GB" }
-    private func start() { loader.start(item) { engine.refresh(); Task { _ = await engine.wake() } } }
+    private func start() { loader.start(item) { engine.downloaded(); Task { _ = await engine.wake() } } }
+    private var room: String {
+        let free = Downloader.free(near: item.to), need = item.bytes + Downloader.spare
+        return "\(Downloader.gb(free)) free on this Mac" + (free < need ? ", \(Downloader.gb(need)) needed" : "")
+    }
 
     @ViewBuilder private var controls: some View {
         switch loader.state {
@@ -38,8 +45,14 @@ struct SetupView: View {
             VStack(spacing: 13) {
                 if case .stopped(let why?) = loader.state { Label(why, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
                 Button(action: start) { Text(loader.have > 0 ? "Continue Download" : "Download Model").frame(minWidth: 170) }.buttonStyle(.borderedProminent).controlSize(.extraLarge).keyboardShortcut(.defaultAction)
-                Text(loader.have > 0 ? "\(Downloader.gb(loader.have)) of \(Downloader.gb(item.bytes)) are here already" : "\(Downloader.gb(Downloader.free(near: item.to))) free on this Mac").font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                Text(loader.have > 0 ? "\(Downloader.gb(loader.have)) of \(Downloader.gb(item.bytes)) are here already" : room).font(.callout).foregroundStyle(.secondary).monospacedDigit()
                 Text("From Hugging Face, made by ISTA-DASLab. By downloading you accept the [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md).").font(.caption).foregroundStyle(.tertiary).multilineTextAlignment(.center)
+                Divider().padding(.top, 9)
+                HStack(spacing: 10) { Text("Already have the model on this Mac?"); Button("Choose Its Folder…") { picking = true } }.padding(.top, 2)
+                if let wrong { Label(wrong, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).font(.callout).fixedSize(horizontal: false, vertical: true) }
+            }
+            .fileImporter(isPresented: $picking, allowedContentTypes: [.folder, UTType(filenameExtension: "gguf") ?? .data]) {
+                if case .success(let u) = $0 { wrong = engine.use(u); if wrong == nil { Task { _ = await engine.wake() } } }
             }
         }
     }

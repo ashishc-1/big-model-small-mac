@@ -22,13 +22,23 @@ Measured on a 16-inch MacBook Pro with an M2 Pro (19-core GPU), 16 GB of memory 
 - In a chat with 7,000 tokens the speed is still 24 to 27 tokens per second, and memory stays at 8 GB.
 - The speed depends on the SSD. Macs with a slower one will be slower.
 
-## What you need
+## Try it without the Terminal
 
-- A Mac with Apple Silicon and at least 16 GB of memory, macOS 15 or newer. Only an M2 Pro has been tested.
+You need a Mac with Apple Silicon (M1 or newer), at least 16 GB of memory, macOS 15 or newer, and 39 GB of free disk space. Only an M2 Pro has been tested.
+
+1. **[Download Local LLM](https://github.com/ashishc-1/big-model-small-mac/releases/latest)** (the zip file under "Assets", 8 MB), open the zip, and move the app to your Applications folder.
+2. Open it. macOS says that it cannot check the app, because it does not come from a registered Apple developer. Click Done, then go to **System Settings > Privacy & Security**, scroll down, and click **Open Anyway**. This is needed once.
+3. Click **Download Model**. It is 34 GB, can be paused, and continues after a restart. The model starts by itself when it is complete.
+
+To get rid of it, delete the model in the app's settings, then move the app to the Trash.
+
+## Build it yourself
+
+You need:
+
+- A Mac with Apple Silicon and at least 16 GB of memory, macOS 15 or newer.
 - About 47 GB of free disk space (41 GB for the smaller build).
 - Apple's command line tools: `xcode-select --install`
-
-## Set it up
 
 ```bash
 git clone https://github.com/ashishc-1/big-model-small-mac
@@ -38,7 +48,7 @@ cd big-model-small-mac
 
 The script builds the engine (a few minutes), downloads the model from Hugging Face (it asks first, checks the file, and can be interrupted and continued) and builds the app. It installs nothing outside the folder and needs no administrator password. `./setup.sh small` uses the 28 GB build, which is a little faster and clearly less accurate.
 
-Then open **Local LLM.app** in the folder.
+Then open **Local LLM.app** in the folder. `app/release.sh VERSION` builds the version for download.
 
 ## The app
 
